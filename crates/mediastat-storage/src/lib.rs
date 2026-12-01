@@ -2,11 +2,13 @@ pub mod diff;
 pub mod export;
 pub mod html_report;
 pub mod snapshot;
+pub mod xlsx_export;
 
 pub use diff::{compute_diff, FolderDelta, SnapshotDiff};
 pub use export::{export_nodes, export_nodes_with_cost, ExportFormat};
 pub use html_report::write_executive_html_report;
 pub use snapshot::{load_csv_snapshot, load_snapshot, save_snapshot};
+pub use xlsx_export::write_xlsx_report;
 
 #[cfg(test)]
 mod tests {
@@ -98,5 +100,104 @@ mod tests {
         assert!(html_txt.contains("<!DOCTYPE html>"));
         assert!(html_txt.contains("plano.dwg"));
         assert!(html_txt.contains(r"CORP\admin"));
+    }
+
+    #[test]
+    fn test_native_xlsx_export_all_five_unit_scales_and_hardlinks() {
+        let dir = tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let mut tree = ScanTree::new();
+        let root = tree.add_root_target(Path::new(r"D:\Archive"));
+
+        // All 5 storage scales: TB, GB, MB, KB, B + hardlink duplicate
+        let tb_file = tree.add_child_full(
+            root,
+            "vm_backup.vhdx",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            1_450_000_000_000, // 1.45 TB
+            1_450_000_000_000,
+            0x100,
+            now - 1_500 * 86_400, // Archive
+        );
+        let gb_file = tree.add_child_full(
+            root,
+            "movie_4k.mp4",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            8_440_000_000, // 8.44 GB
+            8_440_000_000,
+            0x101,
+            now - 5 * 86_400, // Hot
+        );
+        let mb_file = tree.add_child_full(
+            root,
+            "project.rvt",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            912_300_000, // 912.30 MB
+            912_300_000,
+            0x102,
+            now - 60 * 86_400, // Warm
+        );
+        let kb_file = tree.add_child_full(
+            root,
+            "notes.txt",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            450_000, // 450.00 KB
+            450_000,
+            0x103,
+            now - 250 * 86_400, // Cool
+        );
+        let b_file = tree.add_child_full(
+            root,
+            "tiny.cfg",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            512, // 512 B
+            4_096,
+            0x104,
+            now - 500 * 86_400, // Cold
+        );
+        let hl_dup = tree.add_child_full(
+            root,
+            "movie_link.mp4",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            8_440_000_000,
+            8_440_000_000,
+            0x101, // hardlink twin => 0 on-disk bytes
+            now - 5 * 86_400,
+        );
+        tree.deduplicate_hardlinks();
+
+        let tiers = mediastat_core::StorageTierConfig::default_tiers_for(mediastat_core::Language::En);
+        let nodes = vec![tb_file, gb_file, mb_file, kb_file, b_file, hl_dup];
+
+        let xlsx_path = dir.path().join("audit.xlsx");
+        let count = export_nodes_with_cost(
+            &tree,
+            &nodes,
+            ExportFormat::Xlsx,
+            &tiers,
+            18.0,
+            "€",
+            &xlsx_path,
+        )
+        .unwrap();
+        assert_eq!(count, 6);
+
+        let bytes = std::fs::read(&xlsx_path).unwrap();
+        assert!(bytes.len() > 2_000);
+        // Valid ZIP / OOXML signature (PK\x03\x04)
+        assert_eq!(&bytes[0..4], b"PK\x03\x04");
+        // Verify workbook contains all 3 worksheets + table + styles entries in ZIP directory
+        let lossy = String::from_utf8_lossy(&bytes);
+        assert!(lossy.contains("xl/worksheets/sheet1.xml"));
+        assert!(lossy.contains("xl/worksheets/sheet2.xml"));
+        assert!(lossy.contains("xl/worksheets/sheet3.xml"));
+        assert!(lossy.contains("xl/tables/table1.xml"));
+        assert!(lossy.contains("xl/styles.xml"));
     }
 }

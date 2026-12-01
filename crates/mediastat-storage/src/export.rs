@@ -9,9 +9,11 @@ use mediastat_core::{
 use serde::Serialize;
 
 use crate::html_report::write_executive_html_report;
+use crate::xlsx_export::write_xlsx_report;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
+    Xlsx,
     Csv,
     Json,
     Jsonl,
@@ -24,7 +26,11 @@ pub enum ExportFormat {
 impl ExportFormat {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Csv => t("CSV para Excel (.csv)", "Excel-ready CSV (.csv)"),
+            Self::Xlsx => t(
+                "Excel nativo (.xlsx — tabla filtrable TB/GB/MB/KB/B)",
+                "Native Excel (.xlsx — filterable TB/GB/MB/KB/B table)",
+            ),
+            Self::Csv => t("CSV estándar (.csv)", "Standard CSV (.csv)"),
             Self::Json => t("JSON estructurado (.json)", "Structured JSON (.json)"),
             Self::Jsonl => t("JSON Lines streaming (.jsonl)", "Streaming JSON Lines (.jsonl)"),
             Self::ExecutiveHtml => t(
@@ -44,6 +50,7 @@ impl ExportFormat {
 
     pub fn extension(self) -> &'static str {
         match self {
+            Self::Xlsx => "xlsx",
             Self::Csv | Self::PermissionsCsv | Self::DuplicatesCsv => "csv",
             Self::Json => "json",
             Self::Jsonl => "jsonl",
@@ -120,12 +127,15 @@ pub fn export_nodes_with_cost(
     if format == ExportFormat::ExecutiveHtml {
         return write_executive_html_report(tree, nodes, tiers, cost_per_tib, currency, output_path);
     }
+    if format == ExportFormat::Xlsx {
+        return write_xlsx_report(tree, nodes, tiers, output_path);
+    }
 
     let file = File::create(output_path)?;
     let mut writer = BufWriter::new(file);
 
     match format {
-        ExportFormat::ExecutiveHtml => unreachable!(),
+        ExportFormat::ExecutiveHtml | ExportFormat::Xlsx => unreachable!(),
         ExportFormat::Csv => {
             writer.write_all(&[0xEF, 0xBB, 0xBF])?;
             let mut csv_w = csv::Writer::from_writer(writer);

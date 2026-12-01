@@ -1,7 +1,9 @@
+use std::borrow::Cow;
+
 use chrono::{DateTime, Local, TimeZone, Utc};
 
 use crate::categories::FileCategory;
-use crate::settings::{TreemapOptions, VizColorPalette, VolumeColorOverrides};
+use crate::settings::{StorageTierConfig, TreemapOptions, VizColorPalette, VolumeColorOverrides};
 
 /// WinDirStat canonical palette brightness (`CColorSpace::GraphPaletteBrightness = 0.6`).
 pub const GRAPH_PALETTE_BRIGHTNESS: f64 = 0.6;
@@ -175,6 +177,57 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{val:.2} {}", UNITS[unit])
     }
+}
+
+/// Return the SI (1000-based) storage-capacity unit bucket (`B`, `KB`, `MB`, `GB`, `TB`),
+/// matching Microsoft Excel custom number format scaling (`,`, `,,`, `,,,`, `,,,,`).
+#[inline]
+pub fn size_unit_label_si(bytes: u64) -> &'static str {
+    if bytes >= 1_000_000_000_000 {
+        "TB"
+    } else if bytes >= 1_000_000_000 {
+        "GB"
+    } else if bytes >= 1_000_000 {
+        "MB"
+    } else if bytes >= 1_000 {
+        "KB"
+    } else {
+        "B"
+    }
+}
+
+/// Replace tab/CR/LF characters in a TSV cell with spaces so column boundaries stay intact.
+pub fn sanitize_tsv_cell(s: &str) -> Cow<'_, str> {
+    if s.contains(['\t', '\r', '\n']) {
+        Cow::Owned(
+            s.chars()
+                .map(|c| match c {
+                    '\t' | '\r' | '\n' => ' ',
+                    other => other,
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// Classify a Unix timestamp into the matching configured `StorageTierConfig` (e.g., Hot/Warm/Cool/Cold/Archive).
+pub fn classify_storage_tier(
+    tiers: &[StorageTierConfig],
+    mtime: i64,
+    now_unix: i64,
+) -> &str {
+    if mtime <= 0 || tiers.is_empty() {
+        return "—";
+    }
+    let age_days = ((now_unix - mtime).max(0) / 86_400) as u32;
+    tiers
+        .iter()
+        .filter(|tier| age_days >= tier.min_age_days)
+        .max_by_key(|tier| tier.min_age_days)
+        .map(|tier| tier.name.as_str())
+        .unwrap_or("—")
 }
 
 /// Format large integer counts with thousands separators (e.g., `12.450.120`).
@@ -498,5 +551,25 @@ mod tests {
                 assert_ne!(category_color_for_palette(cat, pal), [0, 0, 0]);
             }
         }
+    }
+
+    #[test]
+    fn test_excel_unit_si_and_storage_tier_classification() {
+        assert_eq!(size_unit_label_si(0), "B");
+        assert_eq!(size_unit_label_si(999), "B");
+        assert_eq!(size_unit_label_si(1_000), "KB");
+        assert_eq!(size_unit_label_si(1_000_000), "MB");
+        assert_eq!(size_unit_label_si(1_000_000_000), "GB");
+        assert_eq!(size_unit_label_si(1_000_000_000_000), "TB");
+        assert_eq!(sanitize_tsv_cell("a\tb\nc\rd"), "a b c d");
+
+        let tiers = StorageTierConfig::default_tiers_for(crate::Language::En);
+        let now = 1_800_000_000_i64;
+        assert!(classify_storage_tier(&tiers, now - 5 * 86_400, now).starts_with("Hot"));
+        assert!(classify_storage_tier(&tiers, now - 60 * 86_400, now).starts_with("Warm"));
+        assert!(classify_storage_tier(&tiers, now - 250 * 86_400, now).starts_with("Cool"));
+        assert!(classify_storage_tier(&tiers, now - 500 * 86_400, now).starts_with("Cold"));
+        assert!(classify_storage_tier(&tiers, now - 1500 * 86_400, now).starts_with("Archive"));
+        assert_eq!(classify_storage_tier(&tiers, 0, now), "—");
     }
 }

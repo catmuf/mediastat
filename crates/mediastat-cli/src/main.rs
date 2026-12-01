@@ -34,6 +34,7 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CliExportFormat {
+    Xlsx,
     Csv,
     Json,
     Jsonl,
@@ -46,6 +47,7 @@ enum CliExportFormat {
 impl From<CliExportFormat> for ExportFormat {
     fn from(f: CliExportFormat) -> Self {
         match f {
+            CliExportFormat::Xlsx => ExportFormat::Xlsx,
             CliExportFormat::Csv => ExportFormat::Csv,
             CliExportFormat::Json => ExportFormat::Json,
             CliExportFormat::Jsonl => ExportFormat::Jsonl,
@@ -90,13 +92,16 @@ enum Commands {
         threads: usize,
 
         #[arg(long)]
+        export_xlsx: Option<PathBuf>,
+
+        #[arg(long)]
         export_csv: Option<PathBuf>,
 
         #[arg(long)]
         export_html: Option<PathBuf>,
     },
 
-    /// Export a `.mstat` snapshot to CSV, JSON, JSONL, HTML, Permissions CSV, Duplicates CSV, or Quarantine PS1
+    /// Export a `.mstat` snapshot to Excel (.xlsx), CSV, JSON, JSONL, HTML, Permissions CSV, Duplicates CSV, or Quarantine PS1
     Export {
         snapshot: PathBuf,
 
@@ -187,6 +192,7 @@ fn main() -> Result<()> {
             scan_perms,
             no_mft,
             threads,
+            export_xlsx,
             export_csv,
             export_html,
         } => {
@@ -280,8 +286,19 @@ fn main() -> Result<()> {
                 )
             );
 
-            if export_csv.is_some() || export_html.is_some() {
+            if export_xlsx.is_some() || export_csv.is_some() || export_html.is_some() {
                 let files = tree.all_files_sorted(SizeMetric::Logical);
+                if let Some(xlsx_path) = export_xlsx {
+                    let count = export_nodes(&tree, &files, ExportFormat::Xlsx, &xlsx_path)?;
+                    eprintln!(
+                        "{} ({} {}) {} {}",
+                        t("Excel (.xlsx) exportado", "Excel (.xlsx) exported"),
+                        format_count(count as u64),
+                        t("ficheros", "files"),
+                        t("en", "to"),
+                        xlsx_path.display()
+                    );
+                }
                 if let Some(csv_path) = export_csv {
                     let count = export_nodes(&tree, &files, ExportFormat::Csv, &csv_path)?;
                     eprintln!(

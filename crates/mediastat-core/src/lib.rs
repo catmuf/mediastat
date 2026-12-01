@@ -17,9 +17,10 @@ pub use categories::{
 pub use filtering::{AgeComparison, CompiledFilters, FilterConfig, SizeComparison};
 pub use format::{
     age_color_for_palette, apply_saturation, blend_rgb, category_color_for_palette,
-    extension_color, extension_color_for_palette, format_bytes, format_count, format_timestamp,
-    format_timestamp_opts, free_space_color, hardlinks_color, is_light_rgb, make_bright_color,
-    normalize_color, unknown_space_color, wcag_relative_luminance, windirstat_rank_color,
+    classify_storage_tier, extension_color, extension_color_for_palette, format_bytes,
+    format_count, format_timestamp, format_timestamp_opts, free_space_color, hardlinks_color,
+    is_light_rgb, make_bright_color, normalize_color, sanitize_tsv_cell, size_unit_label_si,
+    unknown_space_color, wcag_relative_luminance, windirstat_rank_color,
     GRAPH_PALETTE_BRIGHTNESS, WINDIRSTAT_FOLDER_BRANCH_8, WINDIRSTAT_PALETTE_18,
     WINDIRSTAT_TREE_DEPTH_8,
 };

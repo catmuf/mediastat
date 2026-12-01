@@ -28,11 +28,11 @@ High-speed disk space analyzer inspired by **WinDirStat (`master` / 2.10)** with
 
 ### 2. Supercharged Advanced Search (`Ctrl+F`) & Universal Multi-Selection
 - **9 File Category Filters** (multi-select chips): *Images*, *Videos*, *Audio*, *Documents*, *CAD / BIM / 3D*, *Archives / Disk Images*, *Executables / Code*, *Databases / Mail*, and *Other*.
-- **Extension Filters**: Multi-value **Include** and **Exclude** fields (`bmp, tif, cr2, dwg`) plus a **`+ From scan`** picker listing the **Top 25 extensions** from the current scan.
+- **Extension Filters & Uncapped Results**: Multi-value **Include** and **Exclude** fields (`bmp, tif, cr2, dwg`, plus `<none>` for extensionless files) paired with an **uncapped, virtualized extension picker** synchronized with the active search filter's exact counts and sizes (with instant text filtering and a toggle to view all scan extensions); search returns **all matching items** by default (with an optional result cap in *Options → General*).
 - **Size, Age, Owner & Diagnostic Filters**: Logical and on-disk size filters with units (`B` / `KB` / `MB` / `GB` / `TB`), file age in days, owner (`DOMAIN\user`), scope (full scan or selected folder), **Regex / Glob / Whole Word / Case-Sensitive / Full Path**, persistent search history, and diagnostic flags (*Duplicates*, *Hardlinks*, *NTFS Compressed*, *Cloud Offline*, *Hidden*, *System*, *Read-Only*, `>260 chars`).
 - **Universal Multi-Selection & Batch Actions** (across *Tree*, *Advanced Search*, *Largest Files*, *Duplicates*, *DACL Permissions*, *SysAdmin Audit*, and *Treemap*):
   - Multi-select via **`Ctrl+Click`**, **`Shift+Click`** (range), **`Ctrl+A`** (all in active view), or row/header checkboxes, plus **`Select redundant copies (keep 1st)`** in Duplicates.
-  - Contextual selection bar and unified **Actions** menu with hierarchy-deduplicated totals: *Copy full paths (`Ctrl+C`)*, *Copy names*, *Copy resolved UNC paths*, *Copy TSV summary for Excel*, *Reveal in Explorer*, *Export selected items (CSV/JSON/JSONL/HTML/Scripts)*, *Exclude in filter*, *Move to folder*, *NTFS/CompactOS compression*, *Remove MOTW*, *Sparsify*, *Sync timestamps*, *Quick SMB Actions (`Ctrl+0..9`)*, and *Batch Recycle Bin / Permanent Delete* with confirmation (protected by **Read-Only Mode**).
+  - Contextual selection bar and unified **Actions** menu with hierarchy-deduplicated totals: *Copy full paths (`Ctrl+C`)*, *Copy names*, *Copy resolved UNC paths*, *Copy TSV summary for Excel*, *Reveal in Explorer*, *Export selected items (Native Excel `.xlsx`/CSV/JSON/JSONL/HTML/Scripts)* — `.xlsx` workbooks include 3 sheets (*Files*, *Extensions*, *Summary*) with native Excel Tables, AutoFilter, native dates, live `SUBTOTAL` totals, and exact numeric byte cells dynamically formatted as `TB`/`GB`/`MB`/`KB`/`B`, *Exclude in filter*, *Move to folder*, *NTFS/CompactOS compression*, *Remove MOTW*, *Sparsify*, *Sync timestamps*, *Quick SMB Actions (`Ctrl+0..9`)*, and *Batch Recycle Bin / Permanent Delete* with confirmation (protected by **Read-Only Mode**).
   - **Multi-Selection Inspector** showing file/folder breakdown, deduplicated logical/physical totals, and removable selected items.
 
 ### 3. SysAdmin Safety, Snapshots & Live Bilingual UI
@@ -94,14 +94,16 @@ cargo test --workspace
 .\target\release\mediastat-cli.exe drives
 .\target\release\mediastat-cli.exe --lang en drives
 
-# 2. Scan with NTFS owners, DACL security audit, Sparse Hash duplicates, CSV, and Executive HTML report
+# 2. Scan with NTFS owners, DACL security audit, Sparse Hash duplicates, Excel (.xlsx), CSV, and Executive HTML report
 .\target\release\mediastat-cli.exe scan P:\Projects \\fileserver\media `
   --out audit.mstat `
   --scan-owners --scan-perms --sparse-dupes `
+  --export-xlsx largest_files.xlsx `
   --export-csv largest_files.csv `
   --export-html executive_report.html
 
-# 3. Export Top N largest files or generate a PowerShell quarantine script from a snapshot
+# 3. Export Top N largest files to native Excel (.xlsx) / CSV or generate a PowerShell quarantine script from a snapshot
+.\target\release\mediastat-cli.exe export audit.mstat --format xlsx --top 500 --out top500.xlsx
 .\target\release\mediastat-cli.exe export audit.mstat --format csv --top 500 --out top500.csv
 .\target\release\mediastat-cli.exe export audit.mstat --format ps1-quarantine --out quarantine.ps1
 
