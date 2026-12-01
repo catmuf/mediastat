@@ -1,6 +1,6 @@
 //! Dedicated "Top Largest Files" tab (WinDirStat 2.10 `FileTopControl` parity).
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{
     format_bytes, format_count, format_timestamp_opts, t, AppSettings, FileCategory, NodeId,
@@ -9,6 +9,7 @@ use mediastat_core::{
 
 use crate::selection::{show_node_actions_menu, MenuScope, NodeAction, SelectionState};
 use crate::shell_actions::reveal_in_explorer;
+use crate::theme::UiPalette;
 use crate::views::sort_header_button;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +156,7 @@ impl LargestFilesState {
             self.last_metric = metric;
         }
 
+        let pal = UiPalette::of(ui);
         let sum_bytes: u64 = self
             .cached_nodes
             .iter()
@@ -171,7 +173,8 @@ impl LargestFilesState {
                 t("del escaneo total", "of full scan")
             ))
             .small()
-            .color(Color32::from_rgb(160, 200, 235)),
+            .strong()
+            .color(pal.info),
         );
         ui.separator();
 
@@ -179,22 +182,28 @@ impl LargestFilesState {
         let all_selected =
             !self.cached_nodes.is_empty() && self.cached_nodes.iter().all(|&n| selection.contains(n));
         let mut sort_clicked: Option<LargestSortColumn> = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("largest_table_hscroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(24.0)) // Select checkbox
+            .column(Column::exact(26.0)) // Select checkbox
             .column(Column::initial(46.0).at_least(36.0)) // #
             .column(Column::initial(85.0).at_least(65.0)) // Logical
             .column(Column::initial(85.0).at_least(65.0)) // Allocated
             .column(Column::initial(60.0).at_least(48.0)) // % Total
             .column(Column::initial(175.0).at_least(100.0).clip(true)) // Name
-            .column(Column::initial(85.0).at_least(65.0)) // Status
+            .column(Column::initial(88.0).at_least(65.0)) // Category
             .column(Column::initial(60.0).at_least(46.0)) // Attrs
             .column(Column::initial(100.0).at_least(65.0).clip(true)) // Owner
-            .column(Column::initial(105.0).at_least(85.0)) // Modified
+            .column(Column::initial(108.0).at_least(85.0)) // Modified
             .column(Column::remainder().at_least(180.0).clip(true)) // Full path
-            .header(22.0, |mut h| {
+            .header(26.0, |mut h| {
                 h.col(|ui| {
                     let mut all_chk = all_selected;
                     if ui
@@ -228,7 +237,7 @@ impl LargestFilesState {
                 hdr(&mut h, t("Ruta completa", "Full path"), LargestSortColumn::FullPath);
             })
             .body(|body| {
-                body.rows(22.0, count, |mut row| {
+                body.rows(24.0, count, |mut row| {
                     let rank = row.index() + 1;
                     let nid = self.cached_nodes[row.index()];
                     let idx = nid.index();
@@ -278,11 +287,10 @@ impl LargestFilesState {
                     });
                     row.col(|ui| {
                         let cat = FileCategory::from_extension(tree.ext(nid));
-                        let [r, g, b] = cat.accent_rgb();
                         ui.label(
                             RichText::new(format!("{} {}", cat.icon(), cat.short_label()))
                                 .small()
-                                .color(Color32::from_rgb(r, g, b)),
+                                .color(pal.adapt_rgb(cat.accent_rgb())),
                         );
                     });
                     row.col(|ui| {
@@ -323,6 +331,7 @@ impl LargestFilesState {
                         });
                     });
                 });
+            });
             });
 
         if let Some(chk_all) = master_toggle {

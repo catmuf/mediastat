@@ -12,14 +12,14 @@ pub mod target_selector;
 pub mod tree_view;
 pub mod watcher_view;
 
-/// Render a clickable sortable table column header with a crisp `▼` / `▲` indicator.
+/// Render a clickable sortable table column header with a crisp `↓` / `↑` indicator.
 /// Returns `true` when clicked.
 pub fn sort_header_button(ui: &mut egui::Ui, label: &str, active: bool, desc: bool) -> bool {
     let text = if active {
         if desc {
-            format!("{label} ▼")
+            format!("{label} ↓")
         } else {
-            format!("{label} ▲")
+            format!("{label} ↑")
         }
     } else {
         label.to_string()
@@ -72,10 +72,12 @@ pub fn show_native_window<R>(
 ) -> Option<R> {
     let pos_key = egui::Id::new(("native_vp_init_pos", cfg.id));
     let focus_key = egui::Id::new(("native_vp_focus_stage", cfg.id));
+    let vp_theme_key = egui::Id::new(("native_vp_theme_gen", cfg.id));
     if !*open {
         ctx.data_mut(|d| {
             d.remove::<Option<egui::Pos2>>(pos_key);
             d.remove::<u8>(focus_key);
+            d.remove::<u64>(vp_theme_key);
         });
         return None;
     }
@@ -124,6 +126,15 @@ pub fn show_native_window<R>(
     }
 
     let vp_id = egui::ViewportId::from_hash_of(cfg.id);
+    let theme_gen = crate::theme::current_theme_generation(ctx);
+    let last_vp_theme_gen = ctx.data(|d| d.get_temp::<u64>(vp_theme_key));
+    let theme_sync_needed = last_vp_theme_gen != Some(theme_gen);
+    let desired_sys_theme = if ctx.style().visuals.dark_mode {
+        egui::SystemTheme::Dark
+    } else {
+        egui::SystemTheme::Light
+    };
+
     let mut keep_open = *open;
     let mut result: Option<R> = None;
     let mut ran_native = false;
@@ -152,6 +163,10 @@ pub fn show_native_window<R>(
             keep_open = win_open && !close_now;
         } else {
             ran_native = true;
+            if theme_sync_needed {
+                vp_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(desired_sys_theme));
+                vp_ctx.request_repaint();
+            }
             if focus_stage < 2 {
                 vp_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 vp_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -178,11 +193,17 @@ pub fn show_native_window<R>(
         ctx.data_mut(|d| {
             d.remove::<Option<egui::Pos2>>(pos_key);
             d.remove::<u8>(focus_key);
+            d.remove::<u64>(vp_theme_key);
         });
         ctx.request_repaint_of(egui::ViewportId::ROOT);
-    } else if ran_native && focus_stage < 2 {
-        ctx.data_mut(|d| d.insert_temp::<u8>(focus_key, focus_stage + 1));
-        ctx.request_repaint();
+    } else {
+        if ran_native && theme_sync_needed {
+            ctx.data_mut(|d| d.insert_temp::<u64>(vp_theme_key, theme_gen));
+        }
+        if ran_native && focus_stage < 2 {
+            ctx.data_mut(|d| d.insert_temp::<u8>(focus_key, focus_stage + 1));
+            ctx.request_repaint();
+        }
     }
     result
 }

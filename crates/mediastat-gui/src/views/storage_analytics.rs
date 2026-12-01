@@ -1,7 +1,11 @@
 //! Storage Tier Analytics & Cloud/NAS Cost Estimator (WinDirStat 2.10 `StorageAnalyticsView` parity).
 
-use egui::{Color32, RichText, Stroke, Ui};
-use mediastat_core::{format_bytes, format_count, t, AppSettings, NodeFlags, ScanTree};
+use egui::{Color32, RichText, Ui};
+use mediastat_core::{
+    format_bytes, format_count, is_light_rgb, t, AppSettings, NodeFlags, ScanTree,
+};
+
+use crate::theme::UiPalette;
 
 const TIB: f64 = 1_099_511_627_776.0;
 
@@ -47,7 +51,8 @@ pub fn show_storage_analytics(ui: &mut Ui, tree: &ScanTree, settings: &mut AppSe
     let monthly_savings = (reclaim_dupes as f64 / TIB) * settings.default_cost_per_tib_monthly;
     let cur = settings.currency_symbol.clone();
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    let pal = UiPalette::of(ui);
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let mo = t("mes", "mo");
         let yr = t("año", "yr");
         ui.horizontal_wrapped(|ui| {
@@ -55,19 +60,18 @@ pub fn show_storage_analytics(ui: &mut Ui, tree: &ScanTree, settings: &mut AppSe
                 "📊 Analítica de Tiers de Almacenamiento y Costes",
                 "📊 Storage Tier & Cost Analytics",
             ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(t("Moneda:", "Currency:"));
-                ui.add(egui::TextEdit::singleline(&mut settings.currency_symbol).desired_width(32.0));
-                ui.label(t("Coste medio/TiB/mes:", "Avg cost/TiB/mo:"));
-                ui.add(
-                    egui::DragValue::new(&mut settings.default_cost_per_tib_monthly)
-                        .speed(0.5)
-                        .range(0.0..=1000.0)
-                        .suffix(format!(" {cur}")),
-                );
-            });
+            ui.separator();
+            ui.label(t("Coste medio/TiB/mes:", "Avg cost/TiB/mo:"));
+            ui.add(
+                egui::DragValue::new(&mut settings.default_cost_per_tib_monthly)
+                    .speed(0.5)
+                    .range(0.0..=1000.0)
+                    .suffix(format!(" {cur}")),
+            );
+            ui.label(t("Moneda:", "Currency:"));
+            ui.add(egui::TextEdit::singleline(&mut settings.currency_symbol).desired_width(36.0));
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         // Executive financial summary strip
         ui.horizontal_wrapped(|ui| {
@@ -80,7 +84,7 @@ pub fn show_storage_analytics(ui: &mut Ui, tree: &ScanTree, settings: &mut AppSe
                     total_monthly_cost * 12.0,
                     format_bytes(summary.total_logical_bytes)
                 ),
-                Color32::from_rgb(76, 166, 255),
+                pal.accent,
             );
             finance_card(
                 ui,
@@ -93,7 +97,7 @@ pub fn show_storage_analytics(ui: &mut Ui, tree: &ScanTree, settings: &mut AppSe
                     format_count(summary.duplicate_groups),
                     t("grupos", "groups")
                 ),
-                Color32::from_rgb(185, 130, 245),
+                pal.purple,
             );
             finance_card(
                 ui,
@@ -104,7 +108,7 @@ pub fn show_storage_analytics(ui: &mut Ui, tree: &ScanTree, settings: &mut AppSe
                     format_bytes(reclaim_dupes),
                     t("recuperables en disco", "reclaimable on disk")
                 ),
-                Color32::from_rgb(76, 210, 128),
+                pal.success,
             );
         });
 
@@ -121,7 +125,7 @@ pub fn show_storage_analytics(ui: &mut Ui, tree: &ScanTree, settings: &mut AppSe
             egui::Sense::hover(),
         );
         let painter = ui.painter();
-        painter.rect_filled(bar_rect, 4.0, Color32::from_gray(38));
+        painter.rect_filled(bar_rect, 4.0, pal.bar_track);
         let mut x_cur = bar_rect.min.x;
         for (i, t) in settings.storage_tiers.iter().enumerate() {
             let frac = (tier_bytes[i] as f64 / total_bytes as f64) as f32;
@@ -134,12 +138,17 @@ pub fn show_storage_analytics(ui: &mut Ui, tree: &ScanTree, settings: &mut AppSe
                 );
                 painter.rect_filled(sr, 2.0, Color32::from_rgb(r, g, b));
                 if seg_w > 54.0 {
+                    let fg = if is_light_rgb([r, g, b]) {
+                        Color32::from_rgb(16, 20, 28)
+                    } else {
+                        Color32::WHITE
+                    };
                     painter.text(
                         sr.center(),
                         egui::Align2::CENTER_CENTER,
                         format!("{:.0}%", frac * 100.0),
                         egui::FontId::proportional(11.0),
-                        Color32::WHITE,
+                        fg,
                     );
                 }
                 x_cur += seg_w;
@@ -148,17 +157,16 @@ pub fn show_storage_analytics(ui: &mut Ui, tree: &ScanTree, settings: &mut AppSe
 
         ui.add_space(10.0);
 
-        // Editable Tier cards
+        // Editable Tier cards (responsive wrap, WCAG contrast on Light & Dark)
         for (i, tier) in settings.storage_tiers.iter_mut().enumerate() {
-            let [r, g, b] = tier.accent_rgb;
-            let accent = Color32::from_rgb(r, g, b);
+            let accent = pal.adapt_rgb(tier.accent_rgb);
             let bytes = tier_bytes[i];
             let pct = (bytes as f64 / total_bytes as f64) * 100.0;
             let cost_mo = (bytes as f64 / TIB) * tier.cost_per_tib_monthly;
 
             egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(r, g, b, 20))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(r, g, b, 110)))
+                .fill(pal.chip_fill(accent))
+                .stroke(pal.chip_stroke(accent))
                 .corner_radius(6.0)
                 .inner_margin(8.0)
                 .show(ui, |ui| {
@@ -174,20 +182,18 @@ pub fn show_storage_analytics(ui: &mut Ui, tree: &ScanTree, settings: &mut AppSe
                                 .range(0.0..=500.0)
                                 .suffix(format!(" {cur}")),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{cost_mo:.2} {cur}/{mo}"))
-                                    .strong()
-                                    .color(accent),
-                            );
-                            ui.separator();
-                            ui.label(format!(
-                                "{} ({pct:.1}%) · {} {}",
-                                format_bytes(bytes),
-                                format_count(tier_files[i]),
-                                t("archivos", "files")
-                            ));
-                        });
+                        ui.separator();
+                        ui.label(format!(
+                            "{} ({pct:.1}%) · {} {}",
+                            format_bytes(bytes),
+                            format_count(tier_files[i]),
+                            t("archivos", "files")
+                        ));
+                        ui.label(
+                            RichText::new(format!("· {cost_mo:.2} {cur}/{mo}"))
+                                .strong()
+                                .color(accent),
+                        );
                     });
                 });
             ui.add_space(4.0);
@@ -196,12 +202,10 @@ pub fn show_storage_analytics(ui: &mut Ui, tree: &ScanTree, settings: &mut AppSe
 }
 
 fn finance_card(ui: &mut Ui, title: &str, big_val: &str, subtitle: &str, accent: Color32) {
+    let pal = UiPalette::of(ui);
     egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24))
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120),
-        ))
+        .fill(pal.chip_fill(accent))
+        .stroke(pal.chip_stroke(accent))
         .corner_radius(8.0)
         .inner_margin(10.0)
         .show(ui, |ui| {

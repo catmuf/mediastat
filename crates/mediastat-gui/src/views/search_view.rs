@@ -8,13 +8,14 @@ use ahash::AHashSet;
 use egui::{Color32, RichText, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{
-    format_bytes, format_count, format_timestamp_opts, t, AppSettings, FileCategory, NodeFlags,
-    NodeId, ScanTree, WinAttrs,
+    format_bytes, format_count, format_timestamp_opts, is_light_rgb, t, AppSettings, ExtensionInfo,
+    FileCategory, NodeFlags, NodeId, ScanTree, SizeMetric, WinAttrs,
 };
 use regex::RegexBuilder;
 
 use crate::selection::{show_node_actions_menu, MenuScope, NodeAction, SelectionState};
 use crate::shell_actions::reveal_in_explorer;
+use crate::theme::UiPalette;
 use crate::views::sort_header_button;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,14 @@ pub struct SearchViewState {
 
     // Results & exact aggregates
     pub results: Vec<NodeId>,
+    pub has_executed_search: bool,
+    pub matched_extensions: Vec<ExtensionInfo>,
+    /// Extensions matching all active search filters *except* `include_exts_input`
+    /// so the extension picker stays 1:1 with the Extensions tab while allowing multi-select.
+    pub picker_extensions: Vec<ExtensionInfo>,
+    pub ext_picker_filter: String,
+    pub ext_picker_use_full_scan: bool,
+    pub search_generation: u64,
     pub total_matches_found: u64,
     pub total_files_matched: u64,
     pub total_dirs_matched: u64,
@@ -125,6 +134,9 @@ pub struct SearchViewState {
     pub sort_desc: bool,
     pub regex_error: Option<String>,
     pub focus_input_requested: bool,
+    cached_sel_rev: u64,
+    cached_sel_search_gen: u64,
+    cached_all_selected: bool,
 }
 
 impl Default for SearchViewState {
@@ -162,6 +174,12 @@ impl Default for SearchViewState {
             only_readonly: false,
             only_long_path: false,
             results: Vec::new(),
+            has_executed_search: false,
+            matched_extensions: Vec::new(),
+            picker_extensions: Vec::new(),
+            ext_picker_filter: String::new(),
+            ext_picker_use_full_scan: false,
+            search_generation: 0,
             total_matches_found: 0,
             total_files_matched: 0,
             total_dirs_matched: 0,
@@ -171,6 +189,9 @@ impl Default for SearchViewState {
             sort_desc: true,
             regex_error: None,
             focus_input_requested: false,
+            cached_sel_rev: u64::MAX,
+            cached_sel_search_gen: u64::MAX,
+            cached_all_selected: false,
         }
     }
 }
@@ -178,14 +199,48 @@ impl Default for SearchViewState {
 impl SearchViewState {
     pub fn reset_filters(&mut self) {
         let adv = self.advanced_open;
+        let search_gen = self.search_generation;
         *self = Self::default();
         self.advanced_open = adv;
+        self.search_generation = search_gen;
+    }
+
+    /// Clear previous scan's results and scoped folder when a new tree/snapshot is loaded.
+    pub fn clear_for_new_tree(&mut self) {
+        self.results.clear();
+        self.matched_extensions.clear();
+        self.picker_extensions.clear();
+        self.ext_picker_filter.clear();
+        self.ext_picker_use_full_scan = false;
+        self.has_executed_search = false;
+        self.scope_folder = None;
+        self.total_matches_found = 0;
+        self.total_files_matched = 0;
+        self.total_dirs_matched = 0;
+        self.total_logical_bytes = 0;
+        self.total_allocated_bytes = 0;
+        self.regex_error = None;
+        self.cached_sel_rev = u64::MAX;
+        self.cached_sel_search_gen = u64::MAX;
+        self.cached_all_selected = false;
     }
 
     /// Jump directly to searching all files of a specific extension (from Extension List context menu).
     pub fn search_for_extension(&mut self, ext: &str, tree: &ScanTree, settings: &mut AppSettings) {
         self.reset_filters();
         self.include_exts_input = ext.trim_start_matches('.').to_ascii_lowercase();
+        self.execute_search(tree, settings);
+    }
+
+    /// Narrow the CURRENT search (preserving age, size, folder scope, and attribute filters)
+    /// to a specific extension selected from the filtered Extensions tab.
+    pub fn narrow_to_extension(&mut self, ext: &str, tree: &ScanTree, settings: &mut AppSettings) {
+        let clean = ext.trim_start_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            return;
+        }
+        self.include_files = true;
+        self.include_exts_input = clean;
         self.execute_search(tree, settings);
     }
 
@@ -196,14 +251,124 @@ impl SearchViewState {
         self.execute_search(tree, settings);
     }
 
+    /// Re-run the active search after tree mutations (deletions/rescans) without duplicating search history.
+    pub fn refresh_search(&mut self, tree: &ScanTree, settings: &mut AppSettings) {
+        if self.has_executed_search {
+            self.execute_search_internal(tree, settings, false);
+        }
+    }
+
+    /// Build a compact human-readable summary of active search filters for the Extensions tab banner.
+    pub fn active_filter_summary(&self, tree: &ScanTree) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let q = self.query.trim();
+        if !q.is_empty() {
+            parts.push(format!("\"{q}\""));
+        }
+        if self.older_than_days > 0 {
+            parts.push(format!("> {} d", self.older_than_days));
+        }
+        if self.newer_than_days > 0 {
+            parts.push(format!("< {} d", self.newer_than_days));
+        }
+        if self.min_logical_val > 0.0 {
+            parts.push(format!("≥ {} {}", self.min_logical_val, self.min_logical_unit.label()));
+        }
+        if self.max_logical_val > 0.0 {
+            parts.push(format!("≤ {} {}", self.max_logical_val, self.max_logical_unit.label()));
+        }
+        if self.min_alloc_val > 0.0 {
+            parts.push(format!(
+                "{} ≥ {} {}",
+                t("disco", "disk"),
+                self.min_alloc_val,
+                self.min_alloc_unit.label()
+            ));
+        }
+        if self.max_alloc_val > 0.0 {
+            parts.push(format!(
+                "{} ≤ {} {}",
+                t("disco", "disk"),
+                self.max_alloc_val,
+                self.max_alloc_unit.label()
+            ));
+        }
+        if !self.selected_categories.is_empty() {
+            let cats: Vec<&str> = self
+                .selected_categories
+                .iter()
+                .map(|c| c.short_label())
+                .collect();
+            parts.push(cats.join("+"));
+        }
+        let inc = self.include_exts_input.trim();
+        if !inc.is_empty() {
+            parts.push(format!("+{inc}"));
+        }
+        let exc = self.exclude_exts_input.trim();
+        if !exc.is_empty() {
+            parts.push(format!("-{exc}"));
+        }
+        if let Some(sf) = self.scope_folder {
+            if sf != NodeId::ROOT && sf.index() < tree.len() {
+                parts.push(format!("📂 {}", tree.name(sf)));
+            }
+        }
+        if !self.owner_query.trim().is_empty() {
+            parts.push(format!("👤 {}", self.owner_query.trim()));
+        }
+        if self.only_duplicates {
+            parts.push(t("Duplicados", "Duplicates").into());
+        }
+        if self.only_hardlinks {
+            parts.push("Hardlinks".into());
+        }
+        if self.only_compressed {
+            parts.push("NTFS".into());
+        }
+        if self.only_offline_cloud {
+            parts.push("Cloud".into());
+        }
+        if self.only_hidden {
+            parts.push(t("Ocultos", "Hidden").into());
+        }
+        if self.only_system {
+            parts.push(t("Sistema", "System").into());
+        }
+        if self.only_readonly {
+            parts.push(t("Solo Lect.", "Read-Only").into());
+        }
+        if self.only_long_path {
+            parts.push(">260".into());
+        }
+        if parts.is_empty() {
+            t("Todos los resultados", "All results").to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
     pub fn execute_search(&mut self, tree: &ScanTree, settings: &mut AppSettings) {
+        self.execute_search_internal(tree, settings, true);
+    }
+
+    fn execute_search_internal(
+        &mut self,
+        tree: &ScanTree,
+        settings: &mut AppSettings,
+        record_history: bool,
+    ) {
         self.results.clear();
+        self.matched_extensions.clear();
+        self.picker_extensions.clear();
         self.total_matches_found = 0;
         self.total_files_matched = 0;
         self.total_dirs_matched = 0;
         self.total_logical_bytes = 0;
         self.total_allocated_bytes = 0;
         self.regex_error = None;
+        self.has_executed_search = true;
+        self.search_generation = self.search_generation.wrapping_add(1);
 
         if tree.is_empty() || (!self.include_files && !self.include_dirs) {
             return;
@@ -235,7 +400,7 @@ impl SearchViewState {
             }
         };
 
-        if !trimmed.is_empty() {
+        if record_history && !trimmed.is_empty() {
             settings.push_search_history(trimmed);
         }
 
@@ -303,8 +468,23 @@ impl SearchViewState {
             AHashSet::new()
         };
 
-        let cap = settings.search_max_results.clamp(100, 200_000);
-        let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = BinaryHeap::with_capacity(cap.min(4096));
+        let limit_cap = if settings.search_limit_results {
+            Some(settings.search_max_results.max(100))
+        } else {
+            None
+        };
+        let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = match limit_cap {
+            Some(cap) => BinaryHeap::with_capacity(cap.min(4096)),
+            None => BinaryHeap::new(),
+        };
+        let mut all_results: Vec<NodeId> = Vec::new();
+        let ext_slots = tree.extensions.entries().len();
+        let mut ext_acc: Vec<(u64, u64, u64)> = vec![(0, 0, 0); ext_slots];
+        let mut picker_ext_acc: Vec<(u64, u64, u64)> = if inc_exts.is_empty() {
+            Vec::new()
+        } else {
+            vec![(0, 0, 0); ext_slots]
+        };
 
         for nid in candidates {
             let idx = nid.index();
@@ -363,7 +543,7 @@ impl SearchViewState {
                 }
             }
 
-            // Category & extension filters apply to files (dirs excluded when file-only filters are active)
+            // Category & exclude-extension filters apply to files (dirs excluded when file-only filters are active)
             let ext = if is_dir { "" } else { tree.ext(nid) };
             if has_cat_filter {
                 if is_dir {
@@ -373,9 +553,6 @@ impl SearchViewState {
                 if !self.selected_categories.contains(&cat) {
                     continue;
                 }
-            }
-            if !inc_exts.is_empty() && (is_dir || !inc_exts.contains(ext)) {
-                continue;
             }
             if !exc_exts.is_empty() && !is_dir && exc_exts.contains(ext) {
                 continue;
@@ -424,7 +601,24 @@ impl SearchViewState {
                 }
             }
 
-            // Matched! Update true totals
+            // Before `inc_exts`: record candidate extension stats so the extension picker
+            // matches all active filters (age, size, category, owner, flags, query, exclude)
+            // and retains sibling extensions while multi-selecting in `include_exts_input`.
+            if !inc_exts.is_empty() {
+                if !is_dir {
+                    let ext_id = tree.ext_ids[idx] as usize;
+                    if let Some(slot) = picker_ext_acc.get_mut(ext_id) {
+                        slot.0 += 1;
+                        slot.1 = slot.1.saturating_add(log_sz);
+                        slot.2 = slot.2.saturating_add(alloc_sz);
+                    }
+                }
+                if is_dir || !inc_exts.contains(ext) {
+                    continue;
+                }
+            }
+
+            // Matched! Update true totals & exact per-extension breakdown across ALL matched files
             self.total_matches_found += 1;
             if is_dir {
                 self.total_dirs_matched += 1;
@@ -432,34 +626,59 @@ impl SearchViewState {
                 self.total_files_matched += 1;
                 self.total_logical_bytes = self.total_logical_bytes.saturating_add(log_sz);
                 self.total_allocated_bytes = self.total_allocated_bytes.saturating_add(alloc_sz);
+                let ext_id = tree.ext_ids[idx] as usize;
+                if let Some(slot) = ext_acc.get_mut(ext_id) {
+                    slot.0 += 1;
+                    slot.1 = slot.1.saturating_add(log_sz);
+                    slot.2 = slot.2.saturating_add(alloc_sz);
+                }
             }
 
-            // Min-heap keeping the top-N largest matches
-            if heap.len() < cap {
-                heap.push(Reverse((log_sz, nid)));
-            } else if let Some(&Reverse((smallest, _))) = heap.peek() {
-                if log_sz > smallest {
-                    heap.pop();
+            if let Some(cap) = limit_cap {
+                // Min-heap keeping the top-N largest matches when user opts into a cap
+                if heap.len() < cap {
                     heap.push(Reverse((log_sz, nid)));
+                } else if let Some(&Reverse((smallest, _))) = heap.peek() {
+                    if log_sz > smallest {
+                        heap.pop();
+                        heap.push(Reverse((log_sz, nid)));
+                    }
                 }
+            } else {
+                all_results.push(nid);
             }
         }
 
-        self.results = heap.into_iter().map(|Reverse((_, id))| id).collect();
+        self.matched_extensions = materialize_ext_stats(tree, ext_acc);
+        self.picker_extensions = if inc_exts.is_empty() {
+            self.matched_extensions.clone()
+        } else {
+            materialize_ext_stats(tree, picker_ext_acc)
+        };
+
+        self.results = if limit_cap.is_some() {
+            heap.into_iter().map(|Reverse((_, id))| id).collect()
+        } else {
+            all_results
+        };
         self.resort_results(tree);
     }
 
     pub fn resort_results(&mut self, tree: &ScanTree) {
         let col = self.sort_col;
         let desc = self.sort_desc;
+        if col == SearchSortColumn::FullPath {
+            self.results.sort_by_cached_key(|&id| tree.resolve_path(id));
+            if desc {
+                self.results.reverse();
+            }
+            return;
+        }
         self.results.sort_unstable_by(|&a, &b| {
             let ia = a.index();
             let ib = b.index();
             let ord = match col {
-                SearchSortColumn::Name => tree
-                    .name(a)
-                    .to_ascii_lowercase()
-                    .cmp(&tree.name(b).to_ascii_lowercase()),
+                SearchSortColumn::Name => cmp_ascii_ignore_case(tree.name(a), tree.name(b)),
                 SearchSortColumn::CategoryExt => tree.ext(a).cmp(tree.ext(b)),
                 SearchSortColumn::LogicalSize | SearchSortColumn::PctTotal => {
                     tree.logical_sizes[ia].cmp(&tree.logical_sizes[ib])
@@ -474,7 +693,7 @@ impl SearchViewState {
                 SearchSortColumn::Attributes => tree.win_attrs[ia]
                     .bits()
                     .cmp(&tree.win_attrs[ib].bits()),
-                SearchSortColumn::FullPath => tree.resolve_path(a).cmp(&tree.resolve_path(b)),
+                SearchSortColumn::FullPath => unreachable!(),
             };
             if desc {
                 ord.reverse()
@@ -501,16 +720,19 @@ impl SearchViewState {
         let mut pending_rclick: Option<NodeId> = None;
         let mut master_toggle: Option<bool> = None;
 
-        // 1. Primary Search Bar + History Dropdown
+        let pal = UiPalette::of(ui);
+
+        // 1. Primary Search Bar + History Dropdown (uniform button heights & responsive input width)
         ui.horizontal_wrapped(|ui| {
             ui.label(t("🔎 Patrón:", "🔎 Pattern:"));
+            let q_w = (ui.available_width() * 0.28).clamp(150.0, 260.0);
             let te = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text(t(
                         "Nombre, *.bak, IMG_*, ^202[0-5].*\\.mov$",
                         "Name, *.bak, IMG_*, ^202[0-5].*\\.mov$",
                     ))
-                    .desired_width(240.0),
+                    .desired_width(q_w),
             );
             if self.focus_input_requested {
                 te.request_focus();
@@ -548,10 +770,13 @@ impl SearchViewState {
             ui.checkbox(&mut self.include_dirs, t("Carpetas", "Folders"));
 
             if ui
-                .button(
-                    RichText::new(t("🔍 Buscar", "🔍 Search"))
-                        .strong()
-                        .color(Color32::from_rgb(100, 185, 255)),
+                .add(
+                    egui::Button::new(
+                        RichText::new(t("🔍 Buscar", "🔍 Search"))
+                            .strong()
+                            .color(pal.primary_btn_text),
+                    )
+                    .fill(pal.primary_btn_fill),
                 )
                 .clicked()
             {
@@ -568,7 +793,7 @@ impl SearchViewState {
                 self.advanced_open = !self.advanced_open;
             }
             if ui
-                .small_button(t("↺ Limpiar", "↺ Reset"))
+                .button(t("↺ Limpiar", "↺ Reset"))
                 .on_hover_text(t(
                     "Restablecer todos los filtros de búsqueda",
                     "Reset all search filters",
@@ -582,7 +807,7 @@ impl SearchViewState {
         // Scope indicator if narrowed to a folder
         if let Some(sf) = self.scope_folder {
             if sf != NodeId::ROOT && sf.index() < tree.len() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!(
                             "📂 {}: {}",
@@ -590,7 +815,8 @@ impl SearchViewState {
                             tree.resolve_path(sf).to_string_lossy()
                         ))
                         .small()
-                        .color(Color32::from_rgb(130, 195, 240)),
+                        .strong()
+                        .color(pal.info),
                     );
                     if ui.small_button(t("✕ Buscar en todo", "✕ Search all")).clicked() {
                         self.scope_folder = None;
@@ -603,7 +829,7 @@ impl SearchViewState {
         // 2. Advanced Search Filter Panel
         if self.advanced_open {
             egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::symmetric(8, 5))
+                .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     // Row A: 9 File Categories
                     ui.horizontal_wrapped(|ui| {
@@ -613,8 +839,19 @@ impl SearchViewState {
                             let [r, g, b] = cat.accent_rgb();
                             let lbl = format!("{} {}", cat.icon(), cat.short_label());
                             let btn = if active {
-                                egui::Button::new(RichText::new(lbl).strong().color(Color32::WHITE))
-                                    .fill(Color32::from_rgba_unmultiplied(r, g, b, 155))
+                                let fill_rgb = if pal.dark {
+                                    [r, g, b]
+                                } else {
+                                    let c = pal.adapt_rgb([r, g, b]);
+                                    [c.r(), c.g(), c.b()]
+                                };
+                                let fg = if is_light_rgb(fill_rgb) {
+                                    Color32::from_rgb(16, 20, 28)
+                                } else {
+                                    Color32::WHITE
+                                };
+                                egui::Button::new(RichText::new(lbl).strong().color(fg))
+                                    .fill(Color32::from_rgb(fill_rgb[0], fill_rgb[1], fill_rgb[2]))
                                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(r, g, b)))
                             } else {
                                 egui::Button::new(RichText::new(lbl).small())
@@ -630,7 +867,7 @@ impl SearchViewState {
                         }
                     });
 
-                    // Row B: Multi-extension include/exclude + Quick-Picker from Top 25 extensions in scan
+                    // Row B: Multi-extension include/exclude + Uncapped Synchronized Extension Picker
                     ui.horizontal_wrapped(|ui| {
                         ui.label(t("Incluir ext.:", "Include ext.:"));
                         let inc_te = ui.add(
@@ -642,34 +879,205 @@ impl SearchViewState {
                             trigger_search = true;
                         }
 
-                        ui.menu_button(t("+ Del escaneo ▾", "+ From scan ▾"), |ui| {
-                            let mut exts: Vec<_> = tree
-                                .extensions
-                                .entries()
-                                .iter()
-                                .filter(|e| e.file_count > 0 && !e.ext.is_empty())
-                                .collect();
-                            exts.sort_unstable_by_key(|e| Reverse(e.total_logical_bytes));
-                            exts.truncate(25);
-                            let current_set = parse_ext_set(&self.include_exts_input);
-                            egui::ScrollArea::vertical()
-                                .max_height(260.0)
-                                .show(ui, |ui| {
-                                    for e in exts {
-                                        let checked = current_set.contains(&e.ext);
-                                        let text = format!(
-                                            ".{}  ({}, {} {})",
-                                            e.ext,
-                                            format_bytes(e.total_logical_bytes),
-                                            format_count(e.file_count),
-                                            t("fich.", "files")
-                                        );
-                                        if ui.selectable_label(checked, text).clicked() {
-                                            toggle_ext_in_csv(&mut self.include_exts_input, &e.ext);
-                                            trigger_search = true;
-                                        }
+                        let global_ext_count = tree
+                            .extensions
+                            .entries()
+                            .iter()
+                            .filter(|e| e.file_count > 0)
+                            .count();
+                        let filtered_ext_count = self.picker_extensions.len();
+                        let use_filter_pool =
+                            self.has_executed_search && !self.ext_picker_use_full_scan;
+                        let picker_btn_label = if use_filter_pool {
+                            format!(
+                                "{} ({}) ▾",
+                                t("+ Del filtro", "+ From filter"),
+                                format_count(filtered_ext_count as u64)
+                            )
+                        } else {
+                            format!(
+                                "{} ({}) ▾",
+                                t("+ Del escaneo", "+ From scan"),
+                                format_count(global_ext_count as u64)
+                            )
+                        };
+
+                        ui.menu_button(picker_btn_label, |ui| {
+                            ui.set_min_width(320.0);
+
+                            // Scope toggle when a search has been executed + clear selected extensions
+                            ui.horizontal_wrapped(|ui| {
+                                if self.has_executed_search {
+                                    if ui
+                                        .selectable_label(
+                                            !self.ext_picker_use_full_scan,
+                                            format!(
+                                                "🔍 {} ({})",
+                                                t("Del filtro", "From filter"),
+                                                format_count(filtered_ext_count as u64)
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ext_picker_use_full_scan = false;
                                     }
-                                });
+                                    if ui
+                                        .selectable_label(
+                                            self.ext_picker_use_full_scan,
+                                            format!(
+                                                "🌐 {} ({})",
+                                                t("Todo el escaneo", "Entire scan"),
+                                                format_count(global_ext_count as u64)
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ext_picker_use_full_scan = true;
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "🌐 {} ({})",
+                                            t("Todo el escaneo", "Entire scan"),
+                                            format_count(global_ext_count as u64)
+                                        ))
+                                        .small()
+                                        .strong(),
+                                    );
+                                }
+                                if !self.include_exts_input.trim().is_empty()
+                                    && ui
+                                        .small_button(t("✕ Limpiar ext.", "✕ Clear exts"))
+                                        .clicked()
+                                {
+                                    self.include_exts_input.clear();
+                                    trigger_search = true;
+                                }
+                            });
+
+                            // Instant text filter inside the extension picker
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ext_picker_filter)
+                                        .hint_text(t(
+                                            "🔎 Filtrar extensión...",
+                                            "🔎 Filter extension...",
+                                        ))
+                                        .desired_width(240.0),
+                                );
+                                if !self.ext_picker_filter.is_empty()
+                                    && ui.small_button("✕").clicked()
+                                {
+                                    self.ext_picker_filter.clear();
+                                }
+                            });
+                            ui.separator();
+
+                            let pool: &[ExtensionInfo] = if use_filter_pool {
+                                &self.picker_extensions
+                            } else {
+                                tree.extensions.entries()
+                            };
+                            let filter_q = self
+                                .ext_picker_filter
+                                .trim()
+                                .trim_start_matches('.')
+                                .to_ascii_lowercase();
+                            let no_ext_es = "(sin ext)";
+                            let no_ext_en = "(no ext)";
+
+                            let mut exts: Vec<&ExtensionInfo> = pool
+                                .iter()
+                                .filter(|e| e.file_count > 0)
+                                .filter(|e| {
+                                    if filter_q.is_empty() {
+                                        true
+                                    } else if e.ext.is_empty() {
+                                        no_ext_es.contains(&filter_q)
+                                            || no_ext_en.contains(&filter_q)
+                                            || NO_EXT_TOKEN.contains(&filter_q)
+                                    } else {
+                                        e.ext.contains(&filter_q)
+                                    }
+                                })
+                                .collect();
+
+                            let metric = settings.size_metric;
+                            let ext_bytes = |e: &ExtensionInfo| match metric {
+                                SizeMetric::Logical => e.total_logical_bytes,
+                                SizeMetric::AllocatedOnDisk => e.total_allocated_bytes,
+                            };
+                            exts.sort_unstable_by(|a, b| {
+                                ext_bytes(b)
+                                    .cmp(&ext_bytes(a))
+                                    .then_with(|| b.file_count.cmp(&a.file_count))
+                                    .then_with(|| a.ext.cmp(&b.ext))
+                            });
+
+                            let current_set = parse_ext_set(&self.include_exts_input);
+                            if exts.is_empty() {
+                                ui.label(
+                                    RichText::new(t(
+                                        "No hay extensiones que coincidan.",
+                                        "No matching extensions.",
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            } else {
+                                let row_h = ui.spacing().interact_size.y.max(20.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("search_ext_picker_scroll")
+                                    .max_height(340.0)
+                                    .auto_shrink([false, true])
+                                    .show_rows(ui, row_h, exts.len(), |ui, range| {
+                                        for e in &exts[range] {
+                                            let checked = current_set.contains(&e.ext);
+                                            let ext_lbl = if e.ext.is_empty() {
+                                                t("(sin ext)", "(no ext)").to_string()
+                                            } else {
+                                                format!(".{}", e.ext)
+                                            };
+                                            let text = format!(
+                                                "{ext_lbl}  ({}, {} {})",
+                                                format_bytes(ext_bytes(e)),
+                                                format_count(e.file_count),
+                                                t("fich.", "files")
+                                            );
+                                            if ui.selectable_label(checked, text).clicked() {
+                                                toggle_ext_in_csv(
+                                                    &mut self.include_exts_input,
+                                                    &e.ext,
+                                                );
+                                                trigger_search = true;
+                                            }
+                                        }
+                                    });
+                            }
+
+                            ui.separator();
+                            let total_pool_count = if use_filter_pool {
+                                filtered_ext_count
+                            } else {
+                                global_ext_count
+                            };
+                            let footer = if filter_q.is_empty() {
+                                format!(
+                                    "{}: {} {}",
+                                    t("Mostrando todas", "Showing all"),
+                                    format_count(exts.len() as u64),
+                                    t("extensiones", "extensions")
+                                )
+                            } else {
+                                format!(
+                                    "{} {} / {} {}",
+                                    t("Mostrando", "Showing"),
+                                    format_count(exts.len() as u64),
+                                    format_count(total_pool_count as u64),
+                                    t("extensiones", "extensions")
+                                )
+                            };
+                            ui.label(RichText::new(footer).small().weak());
                         });
 
                         ui.separator();
@@ -706,63 +1114,106 @@ impl SearchViewState {
                     });
 
                     // Row C: Logical & Physical Size with Units (B / KB / MB / GB / TB)
+                    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(t("Lógico mín:", "Logical min:"));
-                        ui.add(
-                            egui::DragValue::new(&mut self.min_logical_val)
-                                .speed(1.0)
-                                .range(0.0..=1_000_000.0),
-                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.min_logical_val)
+                                    .speed(1.0)
+                                    .range(0.0..=1_000_000.0),
+                            )
+                            .lost_focus()
+                            && enter_pressed
+                        {
+                            trigger_search = true;
+                        }
                         size_unit_combo(ui, "s_min_log_u", &mut self.min_logical_unit);
                         ui.label(t("máx:", "max:"));
-                        ui.add(
-                            egui::DragValue::new(&mut self.max_logical_val)
-                                .speed(1.0)
-                                .range(0.0..=1_000_000.0),
-                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.max_logical_val)
+                                    .speed(1.0)
+                                    .range(0.0..=1_000_000.0),
+                            )
+                            .lost_focus()
+                            && enter_pressed
+                        {
+                            trigger_search = true;
+                        }
                         size_unit_combo(ui, "s_max_log_u", &mut self.max_logical_unit);
 
                         ui.separator();
                         ui.label(t("En Disco mín:", "On Disk min:"));
-                        ui.add(
-                            egui::DragValue::new(&mut self.min_alloc_val)
-                                .speed(1.0)
-                                .range(0.0..=1_000_000.0),
-                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.min_alloc_val)
+                                    .speed(1.0)
+                                    .range(0.0..=1_000_000.0),
+                            )
+                            .lost_focus()
+                            && enter_pressed
+                        {
+                            trigger_search = true;
+                        }
                         size_unit_combo(ui, "s_min_al_u", &mut self.min_alloc_unit);
                         ui.label(t("máx:", "max:"));
-                        ui.add(
-                            egui::DragValue::new(&mut self.max_alloc_val)
-                                .speed(1.0)
-                                .range(0.0..=1_000_000.0),
-                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.max_alloc_val)
+                                    .speed(1.0)
+                                    .range(0.0..=1_000_000.0),
+                            )
+                            .lost_focus()
+                            && enter_pressed
+                        {
+                            trigger_search = true;
+                        }
                         size_unit_combo(ui, "s_max_al_u", &mut self.max_alloc_unit);
                     });
 
                     // Row D: Age, Owner & Diagnostic / Attribute Flags
                     ui.horizontal_wrapped(|ui| {
                         ui.label(t("Más viejo >", "Older than >"));
-                        ui.add(
-                            egui::DragValue::new(&mut self.older_than_days)
-                                .speed(5)
-                                .range(0..=20_000)
-                                .suffix(" d"),
-                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.older_than_days)
+                                    .speed(5)
+                                    .range(0..=20_000)
+                                    .suffix(" d"),
+                            )
+                            .lost_focus()
+                            && enter_pressed
+                        {
+                            trigger_search = true;
+                        }
                         ui.label(t("Más nuevo <", "Newer than <"));
-                        ui.add(
-                            egui::DragValue::new(&mut self.newer_than_days)
-                                .speed(5)
-                                .range(0..=20_000)
-                                .suffix(" d"),
-                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.newer_than_days)
+                                    .speed(5)
+                                    .range(0..=20_000)
+                                    .suffix(" d"),
+                            )
+                            .lost_focus()
+                            && enter_pressed
+                        {
+                            trigger_search = true;
+                        }
                         ui.label(t("Propietario:", "Owner:"));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.owner_query)
-                                .hint_text(t("DOMINIO\\user", "DOMAIN\\user"))
-                                .desired_width(110.0),
-                        );
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.owner_query)
+                                    .hint_text(t("DOMINIO\\user", "DOMAIN\\user"))
+                                    .desired_width(110.0),
+                            )
+                            .lost_focus()
+                            && enter_pressed
+                        {
+                            trigger_search = true;
+                        }
                         ui.separator();
-                        ui.checkbox(&mut self.only_duplicates, t("🧬 Duplicados", "🧬 Duplicates"));
+                        ui.checkbox(&mut self.only_duplicates, t("⧉ Duplicados", "⧉ Duplicates"));
                         ui.checkbox(&mut self.only_hardlinks, "🔗 Hardlinks");
                         ui.checkbox(&mut self.only_compressed, "🗜 NTFS");
                         ui.checkbox(&mut self.only_offline_cloud, "☁ Cloud");
@@ -779,10 +1230,10 @@ impl SearchViewState {
         }
 
         if let Some(err) = &self.regex_error {
-            ui.label(RichText::new(err).color(Color32::from_rgb(240, 80, 80)));
+            ui.label(RichText::new(err).strong().color(pal.danger));
         }
 
-        // 3. Rich Summary Totals Bar
+        // 3. Rich Summary Totals Bar (responsive without RTL overlap)
         let scan_total_logical = tree.logical_sizes.first().copied().unwrap_or(1).max(1);
         let pct_of_scan = (self.total_logical_bytes as f64 / scan_total_logical as f64) * 100.0;
         ui.horizontal_wrapped(|ui| {
@@ -812,55 +1263,73 @@ impl SearchViewState {
                 ))
                 .small()
                 .strong()
-                .color(Color32::from_rgb(155, 205, 245)),
+                .color(pal.info),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        !self.results.is_empty(),
-                        egui::Button::new(t("📤 Exportar resultados...", "📤 Export results...")),
-                    )
+            ui.separator();
+            if !self.results.is_empty()
+                && ui
+                    .button(t("☑ Selec. todo", "☑ Select all"))
+                    .on_hover_text(t(
+                        "Seleccionar todos los resultados visibles (Ctrl+A)",
+                        "Select all visible search results (Ctrl+A)",
+                    ))
                     .clicked()
-                {
-                    action = Some(NodeAction::ExportNodes(self.results.clone()));
-                }
-                if !self.results.is_empty()
-                    && ui
-                        .small_button(t("☑ Selec. todo", "☑ Select all"))
-                        .on_hover_text(t(
-                            "Seleccionar todos los resultados visibles (Ctrl+A)",
-                            "Select all visible search results (Ctrl+A)",
-                        ))
-                        .clicked()
-                {
-                    master_toggle = Some(true);
-                }
-            });
+            {
+                master_toggle = Some(true);
+            }
+            if ui
+                .add_enabled(
+                    !self.results.is_empty(),
+                    egui::Button::new(t("📤 Exportar resultados...", "📤 Export results...")),
+                )
+                .clicked()
+            {
+                action = Some(NodeAction::ExportNodes(self.results.clone()));
+            }
         });
         ui.separator();
 
-        // 4. 10-Column Sortable Results Table + Multi-Select Checkbox Column
+        // 4. 10-Column Sortable Results Table + Horizontal Scroll & Multi-Select Checkbox Column
         let total_rows = self.results.len();
+        let sel_rev = selection.revision();
         let all_results_selected =
-            !self.results.is_empty() && self.results.iter().all(|&n| selection.contains(n));
+            if self.results.is_empty() || selection.len() < self.results.len() {
+                false
+            } else if self.cached_sel_rev == sel_rev
+                && self.cached_sel_search_gen == self.search_generation
+            {
+                self.cached_all_selected
+            } else {
+                let all_sel = self.results.iter().all(|&n| selection.contains(n));
+                self.cached_sel_rev = sel_rev;
+                self.cached_sel_search_gen = self.search_generation;
+                self.cached_all_selected = all_sel;
+                all_sel
+            };
         let show_seconds = settings.show_timestamp_seconds;
 
+        egui::ScrollArea::horizontal()
+            .id_salt("search_table_hscroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(24.0)) // Select checkbox
+            .column(Column::exact(26.0)) // Select checkbox
             .column(Column::initial(175.0).at_least(100.0).clip(true))
-            .column(Column::initial(76.0).at_least(56.0))
-            .column(Column::initial(76.0).at_least(58.0))
-            .column(Column::initial(76.0).at_least(58.0))
-            .column(Column::initial(54.0).at_least(42.0))
+            .column(Column::initial(80.0).at_least(58.0))
+            .column(Column::initial(82.0).at_least(60.0))
+            .column(Column::initial(82.0).at_least(60.0))
+            .column(Column::initial(58.0).at_least(44.0))
             .column(Column::initial(120.0).at_least(78.0).clip(true))
-            .column(Column::initial(104.0).at_least(80.0))
+            .column(Column::initial(108.0).at_least(84.0))
             .column(Column::initial(95.0).at_least(60.0).clip(true))
-            .column(Column::initial(50.0).at_least(38.0))
+            .column(Column::initial(52.0).at_least(38.0))
             .column(Column::remainder().at_least(180.0).clip(true))
-            .header(22.0, |mut h| {
+            .header(26.0, |mut h| {
                 h.col(|ui| {
                     let mut all_chk = all_results_selected;
                     if ui
@@ -894,7 +1363,7 @@ impl SearchViewState {
                 hdr(&mut h, t("Ruta completa", "Full Path"), SearchSortColumn::FullPath);
             })
             .body(|body| {
-                body.rows(22.0, total_rows, |mut row| {
+                body.rows(24.0, total_rows, |mut row| {
                     let nid = self.results[row.index()];
                     let idx = nid.index();
                     let is_dir = tree.is_dir(nid);
@@ -948,13 +1417,12 @@ impl SearchViewState {
                         } else {
                             let ext = tree.ext(nid);
                             let cat = FileCategory::from_extension(ext);
-                            let [r, g, b] = cat.accent_rgb();
                             let txt = if ext.is_empty() {
                                 format!("{} —", cat.icon())
                             } else {
                                 format!("{} .{ext}", cat.icon())
                             };
-                            ui.label(RichText::new(txt).small().color(Color32::from_rgb(r, g, b)))
+                            ui.label(RichText::new(txt).small().color(pal.adapt_rgb(cat.accent_rgb())))
                                 .on_hover_text(cat.label());
                         }
                     });
@@ -970,7 +1438,7 @@ impl SearchViewState {
                             ui.label(
                                 RichText::new("0 B (hl)")
                                     .small()
-                                    .color(Color32::from_rgb(200, 160, 110)),
+                                    .color(pal.hardlink),
                             );
                         } else {
                             ui.label(format_bytes(tree.allocated_sizes[idx]));
@@ -990,7 +1458,7 @@ impl SearchViewState {
                         let a = tree.win_attrs[idx];
                         let mut tags: Vec<&'static str> = Vec::new();
                         if f.contains(NodeFlags::IS_DUPLICATE) {
-                            tags.push(t("🧬 Dup", "🧬 Dup"));
+                            tags.push("⧉ Dup");
                         }
                         if f.contains(NodeFlags::IS_HARDLINK_DUP) {
                             tags.push("🔗 HL");
@@ -1010,7 +1478,8 @@ impl SearchViewState {
                             ui.label(
                                 RichText::new(tags.join(" "))
                                     .small()
-                                    .color(Color32::from_rgb(165, 205, 245)),
+                                    .strong()
+                                    .color(pal.info),
                             );
                         }
                     });
@@ -1071,6 +1540,7 @@ impl SearchViewState {
                         });
                     });
                 });
+            });
             });
 
         if let Some(chk_all) = master_toggle {
@@ -1144,15 +1614,48 @@ fn size_unit_combo(ui: &mut Ui, id: &str, unit: &mut SizeUnit) {
         });
 }
 
+const NO_EXT_TOKEN: &str = "<none>";
+
+fn materialize_ext_stats(tree: &ScanTree, ext_acc: Vec<(u64, u64, u64)>) -> Vec<ExtensionInfo> {
+    ext_acc
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, (cnt, _, _))| cnt > 0)
+        .filter_map(|(id, (cnt, log_b, alloc_b))| {
+            let base = tree.extensions.get(id as u16)?;
+            Some(ExtensionInfo {
+                id: base.id,
+                ext: base.ext.clone(),
+                color: base.color,
+                file_count: cnt,
+                total_logical_bytes: log_b,
+                total_allocated_bytes: alloc_b,
+            })
+        })
+        .collect()
+}
+
+#[inline]
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
 fn parse_ext_set(raw: &str) -> AHashSet<String> {
     raw.split([',', ';', ' ', '\t'])
         .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
         .filter(|s| !s.is_empty())
+        .map(|s| if s == NO_EXT_TOKEN { String::new() } else { s })
         .collect()
 }
 
 fn toggle_ext_in_csv(csv: &mut String, ext: &str) {
-    let ext_low = ext.trim_start_matches('.').to_ascii_lowercase();
+    let ext_low = if ext.is_empty() {
+        NO_EXT_TOKEN.to_string()
+    } else {
+        ext.trim_start_matches('.').to_ascii_lowercase()
+    };
     let mut parts: Vec<String> = csv
         .split([',', ';', ' '])
         .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
@@ -1282,5 +1785,203 @@ mod tests {
         s6.execute_search(&tree, &mut settings);
         assert_eq!(s6.results, vec![bmp]);
         assert_eq!(settings.search_history.first().map(String::as_str), Some("RAW_SCAN.bmp"));
+    }
+
+    #[test]
+    fn test_search_matched_extensions_aggregation_and_narrowing() {
+        let now = chrono::Utc::now().timestamp();
+        let mut tree = ScanTree::new();
+        let root = tree.add_root_target(Path::new(r"D:\Data"));
+        // 10 days old (matches older_than_days = 4)
+        let _old_pdf1 = tree.add_child_full(
+            root,
+            "report1.pdf",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            10_000,
+            12_288,
+            0x2001,
+            now - 10 * 86_400,
+        );
+        let _old_pdf2 = tree.add_child_full(
+            root,
+            "report2.pdf",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            20_000,
+            20_480,
+            0x2002,
+            now - 6 * 86_400,
+        );
+        let _old_dwg = tree.add_child_full(
+            root,
+            "plan.dwg",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            50_000,
+            40_960,
+            0x2003,
+            now - 8 * 86_400,
+        );
+        // Hardlink twin of old_dwg (allocated must be 0 in matched_extensions!)
+        let _old_dwg_hl = tree.add_child_full(
+            root,
+            "plan_link.dwg",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            50_000,
+            40_960,
+            0x2003,
+            now - 8 * 86_400,
+        );
+        // Only 1 day old (must NOT match older_than_days = 4)
+        let _fresh_jpg = tree.add_child_full(
+            root,
+            "today.jpg",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            999_999,
+            999_999,
+            0x2004,
+            now - 86_400,
+        );
+        tree.deduplicate_hardlinks();
+
+        let mut settings = AppSettings::default();
+        let mut s = SearchViewState {
+            older_than_days: 4,
+            ..Default::default()
+        };
+        s.execute_search(&tree, &mut settings);
+        assert!(s.has_executed_search);
+        assert_eq!(s.search_generation, 1);
+        assert_eq!(s.total_files_matched, 4);
+        assert_eq!(s.matched_extensions.len(), 2);
+
+        let pdf_ext = s
+            .matched_extensions
+            .iter()
+            .find(|e| e.ext == "pdf")
+            .expect("pdf extension aggregated");
+        assert_eq!(pdf_ext.file_count, 2);
+        assert_eq!(pdf_ext.total_logical_bytes, 30_000);
+        assert_eq!(pdf_ext.total_allocated_bytes, 32_768);
+
+        let dwg_ext = s
+            .matched_extensions
+            .iter()
+            .find(|e| e.ext == "dwg")
+            .expect("dwg extension aggregated");
+        assert_eq!(dwg_ext.file_count, 2);
+        assert_eq!(dwg_ext.total_logical_bytes, 100_000);
+        assert_eq!(dwg_ext.total_allocated_bytes, 40_960); // hardlink dup deduplicated
+
+        assert!(s.matched_extensions.iter().all(|e| e.ext != "jpg"));
+        assert!(s.active_filter_summary(&tree).contains("> 4 d"));
+
+        // Narrowing to .pdf preserves older_than_days = 4, updates matched_extensions to 1,
+        // and keeps BOTH filtered extensions (.pdf + .dwg) in picker_extensions for multi-select!
+        s.narrow_to_extension("pdf", &tree, &mut settings);
+        assert_eq!(s.older_than_days, 4);
+        assert_eq!(s.total_files_matched, 2);
+        assert_eq!(s.matched_extensions.len(), 1);
+        assert_eq!(s.matched_extensions[0].ext, "pdf");
+        assert_eq!(s.picker_extensions.len(), 2);
+        assert!(s.picker_extensions.iter().all(|e| e.ext != "jpg"));
+
+        // Reset clears active search state
+        s.reset_filters();
+        assert!(!s.has_executed_search);
+        assert!(s.matched_extensions.is_empty());
+        assert!(s.picker_extensions.is_empty());
+    }
+
+    #[test]
+    fn test_uncapped_results_optional_limit_and_full_extension_picker() {
+        let now = chrono::Utc::now().timestamp();
+        let mut tree = ScanTree::new();
+        let root = tree.add_root_target(Path::new(r"D:\BigScan"));
+
+        // Create 40 distinct recent extensions (more than old Top 25 limit) + 1 extensionless file
+        // + 300 old files (so total > 100 cap and global != filtered counts/sizes).
+        for i in 0..40u32 {
+            let name = format!("recent_{i:02}.ext{i:02}");
+            tree.add_child_full(
+                root,
+                &name,
+                NodeFlags::empty(),
+                WinAttrs::ARCHIVE,
+                (i as u64 + 1) * 1_000,
+                (i as u64 + 1) * 4_096,
+                0x3000 + i as u64,
+                now - 86_400, // 1 day old
+            );
+        }
+        tree.add_child_full(
+            root,
+            "README",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            5_000,
+            4_096,
+            0x3999,
+            now - 86_400,
+        );
+        for i in 0..300u32 {
+            let name = format!("old_{i:03}.ext00");
+            tree.add_child_full(
+                root,
+                &name,
+                NodeFlags::empty(),
+                WinAttrs::ARCHIVE,
+                9_000_000,
+                9_000_000,
+                0x4000 + i as u64,
+                now - 30 * 86_400, // 30 days old
+            );
+        }
+
+        // 1. Default settings (`search_limit_results == false`) return ALL 341 matches even if search_max_results = 100
+        let mut settings = AppSettings {
+            search_limit_results: false,
+            search_max_results: 100,
+            ..Default::default()
+        };
+        let mut s = SearchViewState::default();
+        s.execute_search(&tree, &mut settings);
+        assert_eq!(s.total_matches_found, 341);
+        assert_eq!(s.results.len(), 341);
+
+        // 2. Opting into `search_limit_results = true` caps `results` to `search_max_results` while keeping exact totals
+        settings.search_limit_results = true;
+        s.execute_search(&tree, &mut settings);
+        assert_eq!(s.total_matches_found, 341);
+        assert_eq!(s.results.len(), 100);
+
+        // 3. Filtered search (`newer_than_days = 4`): picker_extensions shows ALL 41 filtered extensions
+        //    (40 named + 1 extensionless) with exact filtered file counts and sizes (NOT global partition totals!)
+        settings.search_limit_results = false;
+        s.newer_than_days = 4;
+        s.execute_search(&tree, &mut settings);
+        assert_eq!(s.total_files_matched, 41);
+        assert_eq!(s.matched_extensions.len(), 41);
+        assert_eq!(s.picker_extensions.len(), 41);
+
+        let ext00 = s
+            .picker_extensions
+            .iter()
+            .find(|e| e.ext == "ext00")
+            .expect("ext00 present in filtered picker");
+        assert_eq!(ext00.file_count, 1); // NOT 301 from full partition
+        assert_eq!(ext00.total_logical_bytes, 1_000);
+
+        // 4. Selecting extensionless `<none>` via toggle_ext_in_csv matches ONLY README while preserving all 41 in picker
+        toggle_ext_in_csv(&mut s.include_exts_input, "");
+        assert_eq!(s.include_exts_input, NO_EXT_TOKEN);
+        s.execute_search(&tree, &mut settings);
+        assert_eq!(s.total_files_matched, 1);
+        assert_eq!(s.matched_extensions.len(), 1);
+        assert_eq!(s.matched_extensions[0].ext, "");
+        assert_eq!(s.picker_extensions.len(), 41);
     }
 }

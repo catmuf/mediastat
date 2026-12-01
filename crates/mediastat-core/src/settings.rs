@@ -1053,6 +1053,9 @@ pub struct AppSettings {
     pub exclude_protected_system: bool,
     #[serde(default)]
     pub search_history: Vec<String>,
+    /// When `false` (default), Advanced Search returns all matches without capping.
+    #[serde(default)]
+    pub search_limit_results: bool,
     #[serde(default = "default_search_max")]
     pub search_max_results: usize,
     pub currency_symbol: String,
@@ -1099,6 +1102,7 @@ impl Default for AppSettings {
             exclude_hidden: false,
             exclude_protected_system: false,
             search_history: Vec::new(),
+            search_limit_results: false,
             search_max_results: default_search_max(),
             currency_symbol: "€".into(),
             default_cost_per_tib_monthly: 18.0,
@@ -1256,6 +1260,7 @@ mod tests {
             "tree_columns_visible",
             "process_hardlinks",
             "search_history",
+            "search_limit_results",
             "search_max_results",
         ] {
             obj.remove(k);
@@ -1276,6 +1281,8 @@ mod tests {
         }
         let parsed: AppSettings = serde_json::from_str(&serde_json::to_string(&val).unwrap()).unwrap();
         assert!(parsed.process_hardlinks);
+        assert!(!parsed.search_limit_results);
+        assert_eq!(parsed.search_max_results, 25_000);
         assert!(parsed.tree_bar_classic_depth_colors);
         assert_eq!(parsed.treemap.saturation, 1.0);
         assert!(parsed.treemap.use_rank_extension_colors);

@@ -1,7 +1,7 @@
 //! SysAdmin Audit Tab: Access Denied folders, Long Paths (>260 chars), Cloud Offline files, and NTFS Compression stats.
 
 use ahash::AHashSet;
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{
     format_bytes, format_count, t, IssueKind, NodeFlags, ScanTree, WinAttrs,
@@ -11,6 +11,7 @@ use mediastat_scanner::is_process_elevated;
 use crate::shell_actions::{
     relaunch_as_administrator, reveal_in_explorer, reveal_multiple_in_explorer,
 };
+use crate::theme::UiPalette;
 use crate::views::sort_header_button;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,7 @@ impl SysAdminAuditState {
         }
         let ntfs_saved = ntfs_comp_logical.saturating_sub(ntfs_comp_alloc);
 
+        let pal = UiPalette::of(ui);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut self.filter,
@@ -102,23 +104,22 @@ impl SysAdminAuditState {
                 format!("☁ Cloud/OneDrive Offline ({})", format_count(sum.cloud_offline_count)),
             );
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !is_process_elevated()
-                    && sum.access_denied_count > 0
-                    && ui
-                        .button(
-                            RichText::new(t(
-                                "🛡 Reiniciar como Administrador",
-                                "🛡 Restart as Administrator",
-                            ))
-                            .strong()
-                            .color(Color32::from_rgb(245, 195, 75)),
-                        )
-                        .clicked()
+            if !is_process_elevated() && sum.access_denied_count > 0 {
+                ui.separator();
+                if ui
+                    .button(
+                        RichText::new(t(
+                            "🛡 Reiniciar como Administrador",
+                            "🛡 Restart as Administrator",
+                        ))
+                        .strong()
+                        .color(pal.warning),
+                    )
+                    .clicked()
                 {
                     relaunch_as_administrator();
                 }
-            });
+            }
         });
 
         ui.label(
@@ -138,7 +139,8 @@ impl SysAdminAuditState {
                 format_bytes(ntfs_saved),
             ))
             .small()
-            .color(Color32::from_rgb(150, 200, 235)),
+            .strong()
+            .color(pal.info),
         );
         ui.separator();
 
@@ -182,7 +184,8 @@ impl SysAdminAuditState {
                         "✅ Sin incidencias registradas en esta categoría.",
                         "✅ No issues recorded in this category.",
                     ))
-                    .color(Color32::from_rgb(76, 210, 128)),
+                    .strong()
+                    .color(pal.success),
                 );
             });
             return;
@@ -204,12 +207,9 @@ impl SysAdminAuditState {
                         ))
                         .small()
                         .strong()
-                        .color(Color32::from_rgb(125, 200, 250)),
+                        .color(pal.accent),
                     );
-                    if ui
-                        .small_button(t("📋 Copiar rutas", "📋 Copy paths"))
-                        .clicked()
-                    {
+                    if ui.button(t("📋 Copiar rutas", "📋 Copy paths")).clicked() {
                         let joined = sel_paths
                             .iter()
                             .map(|p| p.to_string_lossy().into_owned())
@@ -217,13 +217,10 @@ impl SysAdminAuditState {
                             .join("\r\n");
                         ui.ctx().copy_text(joined);
                     }
-                    if ui
-                        .small_button(t("📂 Explorador", "📂 Explorer"))
-                        .clicked()
-                    {
+                    if ui.button(t("📂 Explorador", "📂 Explorer")).clicked() {
                         reveal_multiple_in_explorer(&sel_paths, 5);
                     }
-                    if ui.small_button(t("✕ Limpiar", "✕ Clear")).clicked() {
+                    if ui.button(t("✕ Limpiar", "✕ Clear")).clicked() {
                         self.selected_issues.clear();
                     }
                 });
@@ -238,15 +235,21 @@ impl SysAdminAuditState {
         let mut pending_rclick: Option<usize> = None;
         let mut sort_clicked: Option<AuditSortColumn> = None;
 
+        egui::ScrollArea::horizontal()
+            .id_salt("audit_table_hscroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(24.0))
+            .column(Column::exact(26.0))
             .column(Column::initial(160.0).at_least(125.0))
             .column(Column::initial(260.0).at_least(160.0).clip(true))
             .column(Column::remainder().at_least(220.0).clip(true))
-            .header(22.0, |mut h| {
+            .header(26.0, |mut h| {
                 h.col(|ui| {
                     let mut all_chk = all_filtered_sel;
                     if ui.checkbox(&mut all_chk, "").changed() {
@@ -270,14 +273,14 @@ impl SysAdminAuditState {
                 });
             })
             .body(|body| {
-                body.rows(22.0, filtered.len(), |mut row| {
+                body.rows(24.0, filtered.len(), |mut row| {
                     let (orig_idx, iss) = filtered[row.index()];
                     let is_sel = self.selected_issues.contains(&orig_idx);
                     row.set_selected(is_sel);
                     let col = match iss.kind {
-                        IssueKind::AccessDenied => Color32::from_rgb(235, 75, 75),
-                        IssueKind::LongPath => Color32::from_rgb(245, 165, 65),
-                        IssueKind::CloudSkipped => Color32::from_rgb(95, 185, 245),
+                        IssueKind::AccessDenied => pal.danger,
+                        IssueKind::LongPath => pal.warning,
+                        IssueKind::CloudSkipped => pal.info,
                     };
                     row.col(|ui| {
                         let mut chk = is_sel;
@@ -353,6 +356,7 @@ impl SysAdminAuditState {
                         });
                     });
                 });
+            });
             });
 
         if let Some(chk_all) = master_toggle {

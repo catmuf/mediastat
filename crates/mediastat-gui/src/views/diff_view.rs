@@ -1,7 +1,8 @@
-use egui::{Color32, RichText};
+use egui::RichText;
 use mediastat_core::{format_bytes, format_count, t};
 use mediastat_storage::SnapshotDiff;
 
+use crate::theme::UiPalette;
 use crate::views::{show_native_window, NativeWindowConfig};
 
 #[derive(Default)]
@@ -38,6 +39,7 @@ impl DiffModalState {
             },
             &mut keep_open,
             |_vp_ctx, ui, _close_now| {
+                let pal = UiPalette::of(ui);
                 ui.label(
                     RichText::new(format!(
                         "{}: {}   →   {}: {}",
@@ -52,9 +54,9 @@ impl DiffModalState {
                 ui.separator();
 
                 let delta_color = if diff.delta_bytes <= 0 {
-                    Color32::from_rgb(76, 210, 128)
+                    pal.success
                 } else {
-                    Color32::from_rgb(245, 110, 80)
+                    pal.danger
                 };
                 let sign = if diff.delta_bytes >= 0 { "+" } else { "-" };
 
@@ -87,7 +89,7 @@ impl DiffModalState {
                 });
 
                 ui.add_space(8.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                     egui::CollapsingHeader::new(format!(
                         "{} ({})",
                         t(
@@ -102,7 +104,8 @@ impl DiffModalState {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!("+{}", format_bytes(f.delta_bytes as u64)))
-                                        .color(Color32::from_rgb(245, 110, 80)),
+                                        .strong()
+                                        .color(pal.danger),
                                 );
                                 ui.monospace(f.path.to_string_lossy().as_ref());
                             });
@@ -126,7 +129,8 @@ impl DiffModalState {
                                         "-{}",
                                         format_bytes(f.delta_bytes.unsigned_abs())
                                     ))
-                                    .color(Color32::from_rgb(76, 210, 128)),
+                                    .strong()
+                                    .color(pal.success),
                                 );
                                 ui.monospace(f.path.to_string_lossy().as_ref());
                             });

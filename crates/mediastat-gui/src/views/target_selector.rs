@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use mediastat_core::{format_bytes, t, AppSettings, Language, ScanConfig};
 use mediastat_scanner::{is_process_elevated, DriveInfo};
 
 use crate::shell_actions::relaunch_as_administrator;
+use crate::theme::UiPalette;
 use crate::views::{show_native_window, NativeWindowConfig};
 
 pub struct TargetSelectorResult {
@@ -132,29 +133,39 @@ impl TargetSelectorState {
                         ui.separator();
                         ui.add_space(4.0);
 
+                        let pal = UiPalette::of(ui);
                         let ready_count = self.selected_drives.iter().filter(|&&b| b).count()
                             + self.custom_paths.len();
                         ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "{}: {ready_count}",
-                                t("Orígenes seleccionados", "Selected targets")
-                            ));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {ready_count}",
+                                    t("Orígenes seleccionados", "Selected targets")
+                                ))
+                                .strong(),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let start_btn = ui.add_enabled(
                                     ready_count > 0,
                                     egui::Button::new(
                                         RichText::new(t("▶  Iniciar Escaneo", "▶  Start Scan"))
                                             .strong()
-                                            .size(15.0)
-                                            .color(Color32::WHITE),
+                                            .size(14.0)
+                                            .color(pal.primary_btn_text),
                                     )
-                                    .fill(Color32::from_rgb(38, 124, 214))
-                                    .min_size(egui::vec2(160.0, 34.0)),
+                                    .fill(pal.primary_btn_fill)
+                                    .min_size(egui::vec2(165.0, 34.0)),
                                 );
                                 if start_btn.clicked() {
                                     result.start_config = self.build_scan_config(settings);
                                 }
-                                if ui.button(t("Cancelar", "Cancel")).clicked() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(t("Cancelar", "Cancel"))
+                                            .min_size(egui::vec2(96.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
                                     *close_now = true;
                                 }
                             });
@@ -205,12 +216,10 @@ impl TargetSelectorState {
         language_changed: &mut bool,
         pick_folders_requested: &mut bool,
     ) {
-        ui.horizontal(|ui| {
-            ui.heading(t(
-                "1. Unidades / Particiones locales y de red",
-                "1. Local & Network Drives / Shares",
-            ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let pal = UiPalette::of(ui);
+        let wide_header = ui.available_width() >= 640.0;
+        let mut draw_header_controls = |ui: &mut Ui, rtl: bool| {
+            if rtl {
                 for lang in [Language::En, Language::Es] {
                     if ui
                         .selectable_label(
@@ -229,16 +238,72 @@ impl TargetSelectorState {
                 ui.label(RichText::new("🌐").small());
                 if !self.is_elevated
                     && ui
-                        .small_button(t(
-                            "🛡 Reiniciar como Admin (NTFS $MFT)",
-                            "🛡 Restart as Admin (NTFS $MFT)",
+                        .button(
+                            RichText::new(t(
+                                "🛡 Admin (NTFS $MFT)",
+                                "🛡 Admin (NTFS $MFT)",
+                            ))
+                            .strong()
+                            .color(pal.warning),
+                        )
+                        .on_hover_text(t(
+                            "Reiniciar elevado como Administrador para habilitar lectura directa NTFS $MFT",
+                            "Restart elevated as Administrator to enable direct NTFS $MFT read",
                         ))
                         .clicked()
                 {
                     relaunch_as_administrator();
                 }
+            } else {
+                if !self.is_elevated
+                    && ui
+                        .button(
+                            RichText::new(t("🛡 Admin (NTFS $MFT)", "🛡 Admin (NTFS $MFT)"))
+                                .strong()
+                                .color(pal.warning),
+                        )
+                        .clicked()
+                {
+                    relaunch_as_administrator();
+                }
+                ui.label(RichText::new("🌐").small());
+                for lang in [Language::Es, Language::En] {
+                    if ui
+                        .selectable_label(
+                            settings.language == lang,
+                            lang.code().to_ascii_uppercase(),
+                        )
+                        .on_hover_text(lang.native_name())
+                        .clicked()
+                        && settings.language != lang
+                    {
+                        settings.apply_language(lang);
+                        settings.sync_active_language();
+                        *language_changed = true;
+                    }
+                }
+            }
+        };
+
+        if wide_header {
+            ui.horizontal(|ui| {
+                ui.heading(t(
+                    "1. Unidades / Particiones locales y de red",
+                    "1. Local & Network Drives / Shares",
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    draw_header_controls(ui, true);
+                });
             });
-        });
+        } else {
+            ui.heading(t(
+                "1. Unidades / Particiones locales y de red",
+                "1. Local & Network Drives / Shares",
+            ));
+            ui.horizontal_wrapped(|ui| {
+                draw_header_controls(ui, false);
+            });
+        }
         ui.add_space(4.0);
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -248,38 +313,49 @@ impl TargetSelectorState {
                     "No mounted drives detected.",
                 ));
             }
+            let bar_w = if ui.available_width() >= 580.0 {
+                138.0
+            } else {
+                108.0
+            };
             for (idx, d) in self.drives.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if let Some(sel) = self.selected_drives.get_mut(idx) {
-                        ui.checkbox(sel, "");
-                    }
-                    ui.strong(d.path.to_string_lossy().as_ref());
-                    ui.label(&d.label);
-                    if let Some(unc) = &d.unc_remote_path {
-                        ui.label(
-                            RichText::new(format!("→ {unc}"))
-                                .small()
-                                .monospace()
-                                .color(Color32::from_rgb(130, 195, 225)),
-                        );
-                    }
-                    ui.label(
-                        RichText::new(format!("[{} · {}]", d.filesystem, d.media_type.label()))
-                            .small()
-                            .color(Color32::from_rgb(140, 175, 220)),
+                    let left_w = (ui.available_width() - bar_w - 10.0).max(160.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if let Some(sel) = self.selected_drives.get_mut(idx) {
+                                ui.checkbox(sel, "");
+                            }
+                            ui.strong(d.path.to_string_lossy().as_ref());
+                            ui.label(&d.label);
+                            ui.label(
+                                RichText::new(format!("[{} · {}]", d.filesystem, d.media_type.label()))
+                                    .small()
+                                    .color(pal.info),
+                            );
+                            if d.supports_ntfs_mft && self.is_elevated {
+                                ui.label(RichText::new("MFT").small().strong().color(pal.success));
+                            }
+                            if let Some(unc) = &d.unc_remote_path {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("→ {unc}"))
+                                            .small()
+                                            .monospace()
+                                            .color(pal.teal),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(unc);
+                            }
+                        },
                     );
-                    if d.supports_ntfs_mft && self.is_elevated {
-                        ui.label(
-                            RichText::new("MFT")
-                                .small()
-                                .strong()
-                                .color(Color32::from_rgb(80, 200, 120)),
-                        );
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let frac = d.used_fraction();
                         let bar = egui::ProgressBar::new(frac)
-                            .desired_width(130.0)
+                            .desired_width(bar_w)
                             .text(format!(
                                 "{} / {}",
                                 format_bytes(d.used_bytes()),
@@ -298,7 +374,7 @@ impl TargetSelectorState {
         ));
         ui.add_space(4.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button(t("+ Añadir carpeta(s)...", "+ Add folder(s)..."))
                 .clicked()
@@ -307,13 +383,14 @@ impl TargetSelectorState {
             }
             ui.separator();
             ui.label(t("Ruta / UNC:", "Path / UNC:"));
+            let unc_w = (ui.available_width() - 90.0).clamp(160.0, 360.0);
             let te = ui.add(
                 egui::TextEdit::singleline(&mut self.unc_input)
                     .hint_text(t(
                         r"\\fileserver\datos\2025 o P:\Proyectos",
                         r"\\fileserver\data\2025 or P:\Projects",
                     ))
-                    .desired_width(260.0),
+                    .desired_width(unc_w),
             );
             let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (ui.button(t("Añadir", "Add")).clicked() || enter)
@@ -336,7 +413,9 @@ impl TargetSelectorState {
                         if ui.small_button("✕").clicked() {
                             remove_idx = Some(i);
                         }
-                        ui.monospace(p.to_string_lossy().as_ref());
+                        let txt = p.to_string_lossy();
+                        ui.add(egui::Label::new(RichText::new(txt.as_ref()).monospace()).truncate())
+                            .on_hover_text(txt.as_ref());
                     });
                 }
             });
@@ -366,34 +445,30 @@ impl TargetSelectorState {
                 );
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
-                &mut self.resolve_owners,
+        ui.checkbox(
+            &mut self.resolve_owners,
+            t(
+                "Resolver propietario (DOMINIO\\usuario) durante el escaneo (más lento en SMB; también disponible bajo demanda)",
+                "Resolve owner (DOMAIN\\user) during scan (slower on SMB; also available on demand)",
+            ),
+        );
+        ui.checkbox(
+            &mut self.use_ntfs_mft,
+            if self.is_elevated {
                 t(
-                    "Resolver propietario (DOMINIO\\usuario) durante el escaneo (más lento en SMB; también disponible bajo demanda)",
-                    "Resolve owner (DOMAIN\\user) during scan (slower on SMB; also available on demand)",
-                ),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut self.use_ntfs_mft,
-                if self.is_elevated {
-                    t(
-                        "Lectura directa NTFS $MFT en particiones locales (Admin activo)",
-                        "Direct NTFS $MFT read on local volumes (Admin active)",
-                    )
-                } else {
-                    t(
-                        "Intentar NTFS $MFT (requiere Admin; fallback automático a NtQueryDirectoryFile)",
-                        "Try NTFS $MFT (requires Admin; auto-fallback to NtQueryDirectoryFile)",
-                    )
-                },
-            );
-        });
+                    "Lectura directa NTFS $MFT en particiones locales (Admin activo)",
+                    "Direct NTFS $MFT read on local volumes (Admin active)",
+                )
+            } else {
+                t(
+                    "Intentar NTFS $MFT (requiere Admin; fallback automático a NtQueryDirectoryFile)",
+                    "Try NTFS $MFT (requires Admin; auto-fallback to NtQueryDirectoryFile)",
+                )
+            },
+        );
         ui.horizontal(|ui| {
             ui.label(t("Excluir carpetas:", "Exclude folders:"));
-            ui.add(egui::TextEdit::singleline(&mut self.excluded_input).desired_width(420.0));
+            ui.add(egui::TextEdit::singleline(&mut self.excluded_input).desired_width(f32::INFINITY));
         });
     }
 }

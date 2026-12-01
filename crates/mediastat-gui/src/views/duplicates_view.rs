@@ -1,8 +1,9 @@
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use mediastat_core::{format_bytes, format_count, t, AppSettings, NodeId, ScanTree};
 
 use crate::selection::{show_node_actions_menu, MenuScope, NodeAction, SelectionState};
 use crate::shell_actions::reveal_in_explorer;
+use crate::theme::UiPalette;
 
 pub fn show_duplicates_view(
     ui: &mut Ui,
@@ -47,6 +48,7 @@ pub fn show_duplicates_view(
     let mut pending_check: Option<(NodeId, bool)> = None;
     let mut pending_rclick: Option<NodeId> = None;
 
+    let pal = UiPalette::of(ui);
     let total_reclaim: u64 = tree.duplicates.iter().map(|g| g.reclaimable_bytes()).sum();
     ui.horizontal_wrapped(|ui| {
         ui.strong(format!(
@@ -62,24 +64,24 @@ pub fn show_duplicates_view(
                 format_bytes(total_reclaim)
             ))
             .strong()
-            .color(Color32::from_rgb(76, 210, 128)),
+            .color(pal.success),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !redundant_copies.is_empty()
-                && ui
-                    .small_button(t(
-                        "☑ Seleccionar copias redundantes (conservar 1º)",
-                        "☑ Select redundant copies (keep 1st)",
-                    ))
-                    .on_hover_text(t(
-                        "Selecciona todas las copias duplicadas manteniendo intacto el primer archivo de cada grupo",
-                        "Selects all duplicate copies while keeping the first file in each group untouched",
-                    ))
-                    .clicked()
+        if !redundant_copies.is_empty() {
+            ui.separator();
+            if ui
+                .button(t(
+                    "☑ Seleccionar copias redundantes (conservar 1º)",
+                    "☑ Select redundant copies (keep 1st)",
+                ))
+                .on_hover_text(t(
+                    "Selecciona todas las copias duplicadas manteniendo intacto el primer archivo de cada grupo",
+                    "Selects all duplicate copies while keeping the first file in each group untouched",
+                ))
+                .clicked()
             {
                 selection.select_many(redundant_copies.iter().copied());
             }
-        });
+        }
     });
     ui.separator();
 

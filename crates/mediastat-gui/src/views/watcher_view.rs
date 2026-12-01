@@ -3,13 +3,14 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{format_bytes, format_count, format_timestamp_opts, t, ScanTree};
 use mediastat_scanner::{FileWatcher, WatchEvent};
 use regex::RegexBuilder;
 
 use crate::shell_actions::reveal_in_explorer;
+use crate::theme::UiPalette;
 use crate::views::sort_header_button;
 
 const MAX_EVENTS_HISTORY: usize = 20_000;
@@ -87,6 +88,7 @@ impl WatcherViewState {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
 
+        let pal = UiPalette::of(ui);
         ui.horizontal_wrapped(|ui| {
             let running = self.is_running();
             if running {
@@ -94,7 +96,7 @@ impl WatcherViewState {
                     .button(
                         RichText::new(t("⏹ Detener Monitor", "⏹ Stop Monitor"))
                             .strong()
-                            .color(Color32::from_rgb(240, 85, 85)),
+                            .color(pal.danger),
                     )
                     .clicked()
                 {
@@ -103,13 +105,14 @@ impl WatcherViewState {
                 ui.checkbox(&mut self.paused, t("Pausar vista", "Pause view"));
             } else {
                 ui.label(t("Ruta a vigilar:", "Path to watch:"));
+                let w_path = (ui.available_width() * 0.30).clamp(140.0, 260.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.custom_path)
                         .hint_text(t(
                             "Vacío = vigilar orígenes del escaneo actual",
                             "Empty = watch current scan targets",
                         ))
-                        .desired_width(240.0),
+                        .desired_width(w_path),
                 );
                 if ui.button("📁...").clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
@@ -123,7 +126,7 @@ impl WatcherViewState {
                         egui::Button::new(
                             RichText::new(t("▶ Iniciar Monitor en Vivo", "▶ Start Live Monitor"))
                                 .strong()
-                                .color(Color32::from_rgb(76, 210, 128)),
+                                .color(pal.success),
                         ),
                     )
                     .clicked()
@@ -142,7 +145,7 @@ impl WatcherViewState {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter_pattern)
                     .hint_text(t("Filtrar ruta o Regex...", "Filter path or Regex..."))
-                    .desired_width(170.0),
+                    .desired_width(160.0),
             );
             ui.checkbox(&mut self.filter_regex, "Regex");
 
@@ -174,7 +177,8 @@ impl WatcherViewState {
                 format_count(self.events.len() as u64)
             ))
             .small()
-            .color(Color32::from_rgb(160, 200, 235)),
+            .strong()
+            .color(pal.info),
         );
         ui.separator();
 
@@ -222,15 +226,21 @@ impl WatcherViewState {
         });
 
         let mut sort_clicked: Option<WatcherSortColumn> = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("watcher_table_hscroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(Column::initial(135.0).at_least(110.0))
             .column(Column::initial(120.0).at_least(90.0))
             .column(Column::initial(90.0).at_least(65.0))
             .column(Column::remainder().at_least(220.0).clip(true))
-            .header(22.0, |mut h| {
+            .header(26.0, |mut h| {
                 h.col(|ui| {
                     if sort_header_button(ui, t("Hora", "Time"), self.sort_col == WatcherSortColumn::Time, self.sort_desc) {
                         sort_clicked = Some(WatcherSortColumn::Time);
@@ -253,9 +263,9 @@ impl WatcherViewState {
                 });
             })
             .body(|body| {
-                body.rows(21.0, visible.len(), |mut row| {
+                body.rows(24.0, visible.len(), |mut row| {
                     let ev = visible[row.index()];
-                    let [r, g, b] = ev.action.color_rgb();
+                    let act_col = pal.adapt_rgb(ev.action.color_rgb());
                     row.col(|ui| {
                         ui.label(format_timestamp_opts(ev.timestamp_unix, true));
                     });
@@ -263,7 +273,7 @@ impl WatcherViewState {
                         ui.label(
                             RichText::new(ev.action.label())
                                 .strong()
-                                .color(Color32::from_rgb(r, g, b)),
+                                .color(act_col),
                         );
                     });
                     row.col(|ui| {
@@ -283,6 +293,7 @@ impl WatcherViewState {
                         }
                     });
                 });
+            });
             });
 
         if let Some(col) = sort_clicked {

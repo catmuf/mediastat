@@ -4,6 +4,7 @@
 use egui::{Color32, Pos2, Rect, RichText, Stroke, Ui};
 use mediastat_core::{t, LayoutPaneKind, WindowLayoutPreset};
 
+use crate::theme::UiPalette;
 use crate::views::{show_native_window, NativeWindowConfig};
 
 #[derive(Default)]
@@ -34,60 +35,63 @@ impl LayoutPopupState {
                     "MediaStat — 12 Diseños de Ventana (WinDirStat Layout)",
                     "MediaStat — 12 Window Layouts (WinDirStat Layout)",
                 ),
-                default_size: [535.0, 505.0],
-                min_size: [510.0, 480.0],
-                resizable: false,
+                default_size: [560.0, 520.0],
+                min_size: [420.0, 380.0],
+                resizable: true,
                 always_on_top: false,
             },
             &mut keep,
             |_vp_ctx, ui, _close_now| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(t(
                             "12 diseños oficiales de WinDirStat (3×4):",
                             "12 official WinDirStat layouts (3×4):",
                         ))
-                        .small()
                         .strong(),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        legend_dot(ui, Color32::from_rgb(225, 115, 72), t("Mapa", "Map"));
-                        legend_dot(ui, Color32::from_rgb(135, 105, 195), "Ext");
-                        legend_dot(ui, Color32::from_rgb(70, 130, 195), t("Árbol", "Tree"));
-                    });
+                    ui.separator();
+                    legend_dot(ui, Color32::from_rgb(70, 130, 195), t("Árbol", "Tree"));
+                    legend_dot(ui, Color32::from_rgb(135, 105, 195), "Ext");
+                    legend_dot(ui, Color32::from_rgb(225, 115, 72), t("Mapa", "Map"));
                 });
                 ui.add_space(6.0);
 
-                egui::Grid::new("layout_cards_grid_3x4")
-                    .spacing([10.0, 10.0])
-                    .show(ui, |ui| {
-                        for (idx, layout) in WindowLayoutPreset::ALL.iter().copied().enumerate() {
-                            if draw_layout_card(ui, layout, layout == current) {
-                                chosen = Some(layout);
-                            }
-                            if idx % 3 == 2 {
-                                ui.end_row();
-                            }
-                        }
-                    });
+                let card_w = ((ui.available_width() - 28.0) / 3.0).clamp(118.0, 210.0);
+                let card_h = (card_w * 0.60).clamp(78.0, 124.0);
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.checkbox(
-                        float_viz,
-                        t(
-                            "🗗 Ventana libre del SO: Visualización",
-                            "🗗 Free OS Window: Visualization",
-                        ),
-                    );
-                    ui.checkbox(
-                        float_ext,
-                        t(
-                            "🗗 Ventana libre del SO: Extensiones / Inspector",
-                            "🗗 Free OS Window: Extensions / Inspector",
-                        ),
-                    );
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Grid::new("layout_cards_grid_3x4")
+                        .spacing([10.0, 10.0])
+                        .show(ui, |ui| {
+                            for (idx, layout) in WindowLayoutPreset::ALL.iter().copied().enumerate() {
+                                if draw_layout_card(ui, layout, layout == current, card_w, card_h) {
+                                    chosen = Some(layout);
+                                }
+                                if idx % 3 == 2 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            float_viz,
+                            t(
+                                "↗ Ventana libre del SO: Visualización",
+                                "↗ Free OS Window: Visualization",
+                            ),
+                        );
+                        ui.checkbox(
+                            float_ext,
+                            t(
+                                "↗ Ventana libre del SO: Extensiones / Inspector",
+                                "↗ Free OS Window: Extensions / Inspector",
+                            ),
+                        );
+                    });
                 });
             },
         );
@@ -98,27 +102,34 @@ impl LayoutPopupState {
 }
 
 fn legend_dot(ui: &mut Ui, col: Color32, text: &str) {
-    ui.label(RichText::new(text).small().weak());
-    let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
     ui.painter().rect_filled(r, 2.0, col);
+    ui.label(RichText::new(text).small().weak());
 }
 
-fn draw_layout_card(ui: &mut Ui, layout: WindowLayoutPreset, active: bool) -> bool {
-    let card_size = egui::vec2(158.0, 96.0);
+fn draw_layout_card(
+    ui: &mut Ui,
+    layout: WindowLayoutPreset,
+    active: bool,
+    card_w: f32,
+    card_h: f32,
+) -> bool {
+    let pal = UiPalette::of(ui);
+    let card_size = egui::vec2(card_w, card_h);
     let (rect, resp) = ui.allocate_exact_size(card_size, egui::Sense::click());
     let painter = ui.painter();
 
     let bg = if active {
-        Color32::from_rgb(38, 72, 118)
+        pal.card_active
     } else if resp.hovered() {
-        Color32::from_rgb(44, 52, 66)
+        pal.card_hover
     } else {
-        Color32::from_rgb(30, 35, 44)
+        pal.card_bg
     };
     let border = if active {
-        Stroke::new(2.0_f32, Color32::from_rgb(86, 175, 255))
+        Stroke::new(2.0_f32, pal.accent)
     } else {
-        Stroke::new(1.0_f32, Color32::from_gray(75))
+        Stroke::new(1.0_f32, pal.card_border)
     };
 
     painter.rect_filled(rect, 6.0, bg);
@@ -126,7 +137,7 @@ fn draw_layout_card(ui: &mut Ui, layout: WindowLayoutPreset, active: bool) -> bo
 
     let inner = Rect::from_min_max(
         Pos2::new(rect.min.x + 8.0, rect.min.y + 7.0),
-        Pos2::new(rect.max.x - 8.0, rect.max.y - 21.0),
+        Pos2::new(rect.max.x - 8.0, rect.max.y - 22.0),
     );
     let c_tree = Color32::from_rgb(70, 130, 195);
     let c_ext = Color32::from_rgb(135, 105, 195);
@@ -155,17 +166,17 @@ fn draw_layout_card(ui: &mut Ui, layout: WindowLayoutPreset, active: bool) -> bo
                 egui::Align2::CENTER_CENTER,
                 tag,
                 egui::FontId::proportional(9.5),
-                Color32::from_white_alpha(220),
+                Color32::from_white_alpha(230),
             );
         }
     }
 
     painter.text(
-        Pos2::new(rect.center().x, rect.max.y - 10.5),
+        Pos2::new(rect.center().x, rect.max.y - 11.0),
         egui::Align2::CENTER_CENTER,
         layout.label(),
-        egui::FontId::proportional(10.0),
-        Color32::WHITE,
+        egui::FontId::proportional(10.5),
+        ui.visuals().text_color(),
     );
 
     resp.clicked()

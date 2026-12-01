@@ -1,12 +1,13 @@
 //! Permissions / DACL Audit & Owner Quota Breakdown Tab (WinDirStat 2.10 `FilePermsControl` + SysAdmin).
 
 use ahash::AHashMap;
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{format_bytes, format_count, t, AppSettings, NodeFlags, NodeId, ScanTree};
 
 use crate::selection::{show_node_actions_menu, MenuScope, NodeAction, SelectionState};
 use crate::shell_actions::reveal_in_explorer;
+use crate::theme::UiPalette;
 use crate::views::sort_header_button;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,16 +219,22 @@ impl PermissionsViewState {
                 });
 
                 let mut owner_sort_clicked: Option<OwnerSortColumn> = None;
+                egui::ScrollArea::horizontal()
+                    .id_salt("owners_table_hscroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 TableBuilder::new(ui)
                     .striped(true)
                     .resizable(true)
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, false])
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .column(Column::initial(260.0).at_least(150.0).clip(true))
                     .column(Column::initial(95.0).at_least(65.0))
                     .column(Column::initial(115.0).at_least(80.0))
                     .column(Column::initial(115.0).at_least(80.0))
                     .column(Column::remainder().at_least(80.0))
-                    .header(22.0, |mut h| {
+                    .header(26.0, |mut h| {
                         let mut hdr = |row: &mut egui_extras::TableRow<'_, '_>,
                                        label: &str,
                                        col: OwnerSortColumn| {
@@ -244,7 +251,7 @@ impl PermissionsViewState {
                         hdr(&mut h, t("% Total", "% Total"), OwnerSortColumn::Percent);
                     })
                     .body(|body| {
-                        body.rows(22.0, rows.len(), |mut row| {
+                        body.rows(24.0, rows.len(), |mut row| {
                             let (own, cnt, log, alloc) = rows[row.index()];
                             let pct = (log as f64 / total_scan_bytes as f64) * 100.0;
                             row.col(|ui| { ui.strong(own); });
@@ -253,6 +260,7 @@ impl PermissionsViewState {
                             row.col(|ui| { ui.label(format_bytes(alloc)); });
                             row.col(|ui| { ui.label(format!("{pct:.2}%")); });
                         });
+                    });
                     });
 
                 if let Some(col) = owner_sort_clicked {
@@ -393,18 +401,25 @@ impl PermissionsViewState {
                 let mut master_toggle: Option<bool> = None;
                 let mut dacl_sort_clicked: Option<DaclSortColumn> = None;
 
+                let pal = UiPalette::of(ui);
+                egui::ScrollArea::horizontal()
+                    .id_salt("dacl_table_hscroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 TableBuilder::new(ui)
                     .striped(true)
                     .resizable(true)
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, false])
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::exact(24.0)) // Checkbox
+                    .column(Column::exact(26.0)) // Checkbox
                     .column(Column::initial(68.0).at_least(54.0)) // Allow/Deny
                     .column(Column::initial(160.0).at_least(100.0).clip(true)) // Identity
                     .column(Column::initial(110.0).at_least(80.0)) // Rights
-                    .column(Column::initial(78.0).at_least(60.0)) // Inherited
+                    .column(Column::initial(80.0).at_least(60.0)) // Inherited
                     .column(Column::initial(130.0).at_least(80.0).clip(true)) // Owner
                     .column(Column::remainder().at_least(200.0).clip(true)) // Path
-                    .header(22.0, |mut h| {
+                    .header(26.0, |mut h| {
                         h.col(|ui| {
                             let mut all_chk = all_selected;
                             if ui.checkbox(&mut all_chk, "").changed() {
@@ -428,7 +443,7 @@ impl PermissionsViewState {
                         hdr(&mut h, t("Ruta", "Path"), DaclSortColumn::Path);
                     })
                     .body(|body| {
-                        body.rows(21.0, filtered.len(), |mut row| {
+                        body.rows(24.0, filtered.len(), |mut row| {
                             let p = filtered[row.index()];
                             let nid = p.node_id;
                             let valid_nid = nid.is_some() && nid != NodeId::ROOT && nid.index() < tree.len();
@@ -445,9 +460,9 @@ impl PermissionsViewState {
                             });
                             row.col(|ui| {
                                 let col = if p.access_type == "Deny" {
-                                    Color32::from_rgb(235, 70, 70)
+                                    pal.danger
                                 } else {
-                                    Color32::from_rgb(76, 200, 128)
+                                    pal.success
                                 };
                                 ui.label(RichText::new(&p.access_type).strong().color(col));
                             });
@@ -459,7 +474,7 @@ impl PermissionsViewState {
                                 } else {
                                     RichText::new(t("Explícito", "Explicit"))
                                         .strong()
-                                        .color(Color32::from_rgb(245, 180, 70))
+                                        .color(pal.warning)
                                 });
                             });
                             row.col(|ui| { ui.label(RichText::new(&p.owner).small()); });
@@ -497,6 +512,7 @@ impl PermissionsViewState {
                                 }
                             });
                         });
+                    });
                     });
 
                 if let Some(chk_all) = master_toggle {

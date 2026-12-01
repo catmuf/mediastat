@@ -2,14 +2,15 @@
 //! and Shared Context / Batch Action Menu for MediaStat GUI.
 
 use ahash::AHashSet;
-use egui::{Color32, Modifiers, RichText, Ui};
+use egui::{Modifiers, RichText, Ui};
 use mediastat_core::{
-    format_bytes, format_count, format_timestamp_opts, t, AppSettings, FileCategory, NodeFlags,
-    NodeId, ScanTree,
+    format_bytes, format_count, format_timestamp_opts, sanitize_tsv_cell, t, AppSettings,
+    FileCategory, NodeFlags, NodeId, ScanTree,
 };
 use mediastat_scanner::resolve_to_unc_path;
 
 use crate::shell_actions::NtfsCompressionAlg;
+use crate::theme::UiPalette;
 
 /// Unified selection state shared across Tree, Search, Uncompressed Media, Largest Files,
 /// Duplicates, Permissions, Treemap, Inspector, and Top Menus/Toolbar.
@@ -19,6 +20,7 @@ pub struct SelectionState {
     order: Vec<NodeId>,
     primary: Option<NodeId>,
     anchor: Option<NodeId>,
+    revision: u64,
 }
 
 /// Accurate aggregated statistics for the current selection (ancestor-deduplicated to avoid
@@ -103,11 +105,18 @@ impl SelectionState {
         &self.order
     }
 
+    /// Monotonically increasing counter incremented on every selection mutation,
+    /// enabling O(1) per-frame caching for large result tables.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn clear(&mut self) {
         self.selected.clear();
         self.order.clear();
         self.primary = None;
         self.anchor = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn select_single(&mut self, id: NodeId) {
@@ -121,6 +130,7 @@ impl SelectionState {
         self.order.push(id);
         self.primary = Some(id);
         self.anchor = Some(id);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn toggle(&mut self, id: NodeId) {
@@ -141,6 +151,7 @@ impl SelectionState {
             self.primary = Some(id);
             self.anchor = Some(id);
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn set_checked(&mut self, id: NodeId, checked: bool) {
@@ -153,6 +164,7 @@ impl SelectionState {
             }
             self.primary = Some(id);
             self.anchor = Some(id);
+            self.revision = self.revision.wrapping_add(1);
         } else if self.selected.remove(&id) {
             self.order.retain(|&n| n != id);
             if self.primary == Some(id) {
@@ -161,6 +173,7 @@ impl SelectionState {
             if self.anchor == Some(id) {
                 self.anchor = self.primary;
             }
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -203,6 +216,7 @@ impl SelectionState {
         if self.anchor.is_none() {
             self.anchor = Some(ordered_visible[anchor_pos]);
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Standard click handler: plain click = single, `Ctrl+Click` = toggle, `Shift+Click` = range.
@@ -244,6 +258,8 @@ impl SelectionState {
     pub fn select_all(&mut self, ordered_visible: &[NodeId]) {
         self.selected.clear();
         self.order.clear();
+        self.selected.reserve(ordered_visible.len());
+        self.order.reserve(ordered_visible.len());
         for &nid in ordered_visible {
             if nid.is_some() && nid != NodeId::ROOT && self.selected.insert(nid) {
                 self.order.push(nid);
@@ -251,6 +267,7 @@ impl SelectionState {
         }
         self.primary = self.order.first().copied();
         self.anchor = self.primary;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn select_many(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
@@ -263,11 +280,14 @@ impl SelectionState {
         }
         self.primary = self.order.first().copied();
         self.anchor = self.primary;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn invert_selection(&mut self, ordered_visible: &[NodeId]) {
         let prev = std::mem::take(&mut self.selected);
         self.order.clear();
+        self.selected.reserve(ordered_visible.len().saturating_sub(prev.len()));
+        self.order.reserve(ordered_visible.len().saturating_sub(prev.len()));
         for &nid in ordered_visible {
             if nid.is_some() && nid != NodeId::ROOT && !prev.contains(&nid) && self.selected.insert(nid) {
                 self.order.push(nid);
@@ -275,9 +295,11 @@ impl SelectionState {
         }
         self.primary = self.order.first().copied();
         self.anchor = self.primary;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn prune_invalid(&mut self, tree: &ScanTree) {
+        let before = self.order.len();
         self.order.retain(|&nid| {
             let ok = nid.is_some()
                 && nid != NodeId::ROOT
@@ -297,6 +319,9 @@ impl SelectionState {
             if !self.selected.contains(&a) {
                 self.anchor = self.primary;
             }
+        }
+        if self.order.len() != before {
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -438,9 +463,10 @@ pub fn format_tsv_summary_for_clipboard(
 ) -> String {
     let mut lines = Vec::with_capacity(nodes.len() + 1);
     lines.push(format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         t("Nombre", "Name"),
         t("Tipo", "Type"),
+        t("Tipo/Ext", "Type/Ext"),
         t("Lógico", "Logical"),
         t("En Disco", "On Disk"),
         t("Categoría", "Category"),
@@ -458,6 +484,16 @@ pub fn format_tsv_summary_for_clipboard(
         } else {
             t("Archivo", "File")
         };
+        let type_ext = if is_dir {
+            t("Carpeta", "Folder").to_string()
+        } else {
+            let ext = tree.ext(nid);
+            if ext.is_empty() {
+                t("(sin ext)", "(no ext)").to_string()
+            } else {
+                format!(".{ext}")
+            }
+        };
         let category = if is_dir {
             "—"
         } else {
@@ -465,15 +501,17 @@ pub fn format_tsv_summary_for_clipboard(
         };
         let ts = format_timestamp_opts(tree.mtimes[idx], show_seconds);
         let path = tree.resolve_path(nid);
+        let path_lossy = path.to_string_lossy();
         lines.push(format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            tree.name(nid),
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            sanitize_tsv_cell(tree.name(nid)),
             kind,
+            type_ext,
             format_bytes(tree.logical_sizes[idx]),
             format_bytes(tree.allocated_sizes[idx]),
             category,
             ts,
-            path.to_string_lossy()
+            sanitize_tsv_cell(&path_lossy)
         ));
     }
     lines.join("\r\n")
@@ -507,6 +545,7 @@ pub fn show_node_actions_menu(
     let primary = single.unwrap_or(targets[0]);
     let primary_is_dir = tree.is_dir(primary);
 
+    let pal = UiPalette::of(ui);
     // Multi-selection header summary banner
     if is_multi {
         ui.label(
@@ -522,7 +561,7 @@ pub fn show_node_actions_menu(
             ))
             .small()
             .strong()
-            .color(Color32::from_rgb(125, 200, 250)),
+            .color(pal.accent),
         );
         ui.separator();
     }
@@ -840,14 +879,14 @@ pub fn show_node_actions_menu(
 
         let sparse_lbl = if stats.file_count > 1 {
             format!(
-                "🕳 {} ({})",
+                "◌ {} ({})",
                 t("Sparsificar ficheros (fsutil)", "Sparsify files (fsutil)"),
                 stats.file_count
             )
         } else {
             t(
-                "🕳 Sparsificar fichero (fsutil)",
-                "🕳 Sparsify file (fsutil)",
+                "◌ Sparsificar fichero (fsutil)",
+                "◌ Sparsify file (fsutil)",
             )
             .to_string()
         };
@@ -985,7 +1024,7 @@ pub fn show_node_actions_menu(
     if ui
         .add_enabled(
             !read_only_locked,
-            egui::Button::new(RichText::new(del_lbl).color(Color32::from_rgb(240, 85, 85))),
+            egui::Button::new(RichText::new(del_lbl).color(pal.danger)),
         )
         .on_disabled_hover_text(lock_hint)
         .clicked()
@@ -1092,9 +1131,43 @@ mod tests {
         let names = format_names_for_clipboard(sel.items(), &tree);
         assert_eq!(names, "Media\r\na.bmp\r\nnotes.txt");
 
-        let tsv = format_tsv_summary_for_clipboard(&[f1, f2], &tree, false);
-        assert_eq!(tsv.lines().count(), 3); // header + 2 rows
-        assert!(tsv.contains("a.bmp"));
-        assert!(tsv.contains("b.png"));
+        let mut tree_with_no_ext = tree.clone();
+        let no_ext_file = tree_with_no_ext.add_child(
+            folder,
+            "README",
+            NodeFlags::empty(),
+            512,
+            4_096,
+            1_700_000_004,
+        );
+        let tsv = format_tsv_summary_for_clipboard(
+            &[folder, f1, f2, no_ext_file],
+            &tree_with_no_ext,
+            false,
+        );
+        let tsv_lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(tsv_lines.len(), 5); // header + 4 rows
+        assert_eq!(tsv_lines[0].split('\t').count(), 8);
+        assert!(tsv_lines[0].contains("Tipo/Ext") || tsv_lines[0].contains("Type/Ext"));
+
+        let folder_cols: Vec<&str> = tsv_lines[1].split('\t').collect();
+        assert_eq!(folder_cols.len(), 8);
+        assert_eq!(folder_cols[0], "Media");
+        assert!(folder_cols[2] == "Carpeta" || folder_cols[2] == "Folder");
+
+        let bmp_cols: Vec<&str> = tsv_lines[2].split('\t').collect();
+        assert_eq!(bmp_cols.len(), 8);
+        assert_eq!(bmp_cols[0], "a.bmp");
+        assert_eq!(bmp_cols[2], ".bmp");
+
+        let png_cols: Vec<&str> = tsv_lines[3].split('\t').collect();
+        assert_eq!(png_cols.len(), 8);
+        assert_eq!(png_cols[0], "b.png");
+        assert_eq!(png_cols[2], ".png");
+
+        let no_ext_cols: Vec<&str> = tsv_lines[4].split('\t').collect();
+        assert_eq!(no_ext_cols.len(), 8);
+        assert_eq!(no_ext_cols[0], "README");
+        assert!(no_ext_cols[2] == "(sin ext)" || no_ext_cols[2] == "(no ext)");
     }
 }

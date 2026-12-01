@@ -36,11 +36,14 @@ use crate::shell_actions::{
     sync_folder_dates_to_newest, NtfsCompressionAlg, ThumbnailLoader, WindowsSysTool,
 };
 use crate::sunburst::{show_sunburst, VizAction};
+use crate::theme::{apply_visual_theme, setup_fonts, UiPalette};
 use crate::treemap::{draw_mini_cushion_rect, extension_display_color, SpecialTile, TreemapCache};
 use crate::views::{bring_native_window_to_front, show_native_window, NativeWindowConfig};
 use crate::views::diff_view::DiffModalState;
 use crate::views::duplicates_view::show_duplicates_view;
-use crate::views::inspector_panel::{RightPanelAction, RightPanelState, RightTab};
+use crate::views::inspector_panel::{
+    ExtensionsScope, RightPanelAction, RightPanelState, RightTab,
+};
 use crate::views::largest_files::LargestFilesState;
 use crate::views::layout_popup::LayoutPopupState;
 use crate::views::options_dialog::{OptionsDialogState, OptionsTab};
@@ -100,6 +103,7 @@ pub struct MediaStatApp {
     // Subviews & Dialogs
     target_selector: TargetSelectorState,
     startup_selector_countdown: u8,
+    last_screen_size: egui::Vec2,
     tree_view: TreeViewState,
     largest_files: LargestFilesState,
     search_view: SearchViewState,
@@ -145,7 +149,8 @@ impl MediaStatApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings = AppSettings::load_or_default();
         settings.sync_active_language();
-        apply_visual_theme(&cc.egui_ctx, settings.dark_mode, settings.ui_scale_percent);
+        setup_fonts(&cc.egui_ctx);
+        apply_visual_theme(&cc.egui_ctx, settings.dark_mode, settings.ui_scale_percent, false);
         let drives = enumerate_drives();
         let read_only_locked = settings.read_only_lock_by_default;
         let is_elevated = is_process_elevated();
@@ -169,6 +174,7 @@ impl MediaStatApp {
             main_tab: MainTab::DirectoryTree,
             target_selector,
             startup_selector_countdown: 3,
+            last_screen_size: egui::Vec2::ZERO,
             tree_view: TreeViewState::default(),
             largest_files: LargestFilesState::default(),
             search_view: SearchViewState::default(),
@@ -184,7 +190,7 @@ impl MediaStatApp {
             shortcuts_open: false,
             about_open: false,
             export_open: false,
-            export_format: ExportFormat::Csv,
+            export_format: ExportFormat::Xlsx,
             export_top_5000: true,
             export_custom_nodes: None,
             pending_confirm: None,
@@ -217,6 +223,7 @@ impl MediaStatApp {
         self.treemap.invalidate();
         self.tree_view.dirty = true;
         self.largest_files.invalidate();
+        self.search_view.refresh_search(&self.tree, &mut self.settings);
     }
 
     fn install_new_tree(&mut self, tree: ScanTree) {
@@ -228,7 +235,9 @@ impl MediaStatApp {
         self.treemap.invalidate();
         self.tree_view.reset_for_new_tree(&self.tree, self.tree_gen);
         self.largest_files.invalidate();
+        self.search_view.clear_for_new_tree();
         self.right_panel.highlighted_ext_id = None;
+        self.right_panel.force_global_extensions = false;
         self.thumb_loader.clear();
         self.recycle_bin_stats = query_recycle_bin();
     }
@@ -830,6 +839,9 @@ impl MediaStatApp {
                 self.main_tab = MainTab::Search;
                 self.search_view
                     .search_in_folder(nid, &self.tree, &mut self.settings);
+                self.right_panel.active_tab = RightTab::Extensions;
+                self.right_panel.force_global_extensions = false;
+                self.settings.show_extensions_panel = true;
             }
             NodeAction::RefreshSelected(nid) => {
                 self.start_rescan_subtree(nid, ctx.clone());
@@ -2209,13 +2221,13 @@ impl MediaStatApp {
                     }
                     ui.checkbox(
                         &mut self.settings.float_visualization,
-                        t("🗗 Flotar Visualización", "🗗 Detach Visualization"),
+                        t("↗ Flotar Visualización", "↗ Detach Visualization"),
                     );
                     ui.checkbox(
                         &mut self.settings.float_extensions_panel,
                         t(
-                            "🗗 Flotar Extensiones/Inspector",
-                            "🗗 Detach Extensions/Inspector",
+                            "↗ Flotar Extensiones/Inspector",
+                            "↗ Detach Extensions/Inspector",
                         ),
                     );
                     if ui
@@ -2241,7 +2253,8 @@ impl MediaStatApp {
                         for pct in [100u16, 125, 150, 175, 200] {
                             if ui.selectable_label(self.settings.ui_scale_percent == pct, format!("{pct}%")).clicked() {
                                 self.settings.ui_scale_percent = pct;
-                                apply_visual_theme(ctx, self.settings.dark_mode, pct);
+                                apply_visual_theme(ctx, self.settings.dark_mode, pct, true);
+                                let _ = self.settings.save();
                                 ui.close_menu();
                             }
                         }
@@ -2296,40 +2309,62 @@ impl MediaStatApp {
                 });
             });
 
-            // 2. Classic + Modern Toolbar
+            // 2. Classic + Modern Responsive Toolbar (uniform button alignment, zero RTL overlap)
             if self.settings.show_toolbar {
+                let pal = UiPalette::of(ui);
                 ui.separator();
-                ui.horizontal_wrapped(|ui| {
+                let wide_toolbar = ui.available_width() >= 1060.0;
+                let mut open_targets = false;
+                let mut rescan_primary = false;
+                let mut toggle_pause = false;
+                let mut cancel_scan = false;
+                let mut load_snap = false;
+                let mut save_snap = false;
+                let mut open_export = false;
+                let mut copy_paths = false;
+                let mut reveal_exp = false;
+                let mut open_ps = false;
+                let mut open_props = false;
+                let mut trash_sel = false;
+                let mut toggle_layout = false;
+                let mut open_options = false;
+                let mut toggle_theme = false;
+                let mut toggle_lock = false;
+                let mut elevate_admin = false;
+                let mut toggle_metric = false;
+
+                let has_sel = !self.selection.is_empty();
+                let primary = self.selection.primary();
+                let scanning = self.scanning;
+                let paused = scanning && self.progress.is_paused();
+                let tree_empty = self.tree.is_empty();
+                let read_only = self.read_only_locked;
+                let elevated = self.is_elevated;
+                let dark_mode = self.settings.dark_mode;
+                let size_metric = self.settings.size_metric;
+
+                let mut draw_primary_actions = |ui: &mut Ui| {
                     if ui
-                        .add_enabled(!self.scanning, egui::Button::new(t("🖴 Abrir...", "🖴 Open...")))
+                        .add_enabled(!scanning, egui::Button::new(t("📂 Abrir...", "📂 Open...")))
                         .on_hover_text(t(
                             "Seleccionar unidades / carpetas (Ctrl+O)",
                             "Select drives / folders (Ctrl+O)",
                         ))
                         .clicked()
                     {
-                        self.target_selector.refresh_drives(enumerate_drives());
-                        self.target_selector.open = true;
-                        bring_native_window_to_front(ctx, "target_selector_window");
+                        open_targets = true;
                     }
                     if ui
-                        .add_enabled(
-                            !self.scanning && self.selection.primary().is_some(),
-                            egui::Button::new("↻ F5"),
-                        )
+                        .add_enabled(!scanning && primary.is_some(), egui::Button::new("↻ F5"))
                         .on_hover_text(t(
                             "Refrescar carpeta seleccionada sin re-escanear todo",
                             "Refresh selected folder without re-scanning everything",
                         ))
                         .clicked()
                     {
-                        if let Some(n) = self.selection.primary() {
-                            self.start_rescan_subtree(n, ctx.clone());
-                        }
+                        rescan_primary = true;
                     }
-
-                    if self.scanning {
-                        let paused = self.progress.is_paused();
+                    if scanning {
                         if ui
                             .button(if paused {
                                 t("▶ Reanudar", "▶ Resume")
@@ -2338,50 +2373,47 @@ impl MediaStatApp {
                             })
                             .clicked()
                         {
-                            self.progress.set_paused(!paused);
+                            toggle_pause = true;
                         }
                         if ui
                             .button(
                                 RichText::new(t("⏹ Detener", "⏹ Stop"))
-                                    .color(Color32::from_rgb(240, 85, 85)),
+                                    .strong()
+                                    .color(pal.danger),
                             )
                             .clicked()
                         {
-                            self.progress.request_cancel();
+                            cancel_scan = true;
                         }
                     }
 
                     ui.separator();
                     if ui
-                        .add_enabled(!self.scanning, egui::Button::new(t("📂 Cargar", "📂 Load")))
-                        .on_hover_text(t("Abrir .mstat o CSV", "Open .mstat or CSV"))
+                        .add_enabled(!scanning, egui::Button::new(t("Cargar", "Load")))
+                        .on_hover_text(t("Abrir snapshot .mstat o CSV", "Open .mstat or CSV snapshot"))
                         .clicked()
                     {
-                        self.load_snapshot_dialog(ctx.clone());
+                        load_snap = true;
                     }
                     if ui
-                        .add_enabled(!self.tree.is_empty(), egui::Button::new(t("💾 Guardar", "💾 Save")))
-                        .on_hover_text(t("Guardar snapshot .mstat", "Save .mstat snapshot"))
+                        .add_enabled(!tree_empty, egui::Button::new(t("Guardar", "Save")))
+                        .on_hover_text(t("Guardar snapshot .mstat (Ctrl+S)", "Save .mstat snapshot (Ctrl+S)"))
                         .clicked()
                     {
-                        self.save_snapshot_dialog();
+                        save_snap = true;
                     }
                     if ui
-                        .add_enabled(!self.tree.is_empty(), egui::Button::new(t("📤 Exportar", "📤 Export")))
+                        .add_enabled(!tree_empty, egui::Button::new(t("Exportar", "Export")))
                         .on_hover_text(t(
                             "CSV / JSON / Reporte HTML / Scripts",
                             "CSV / JSON / HTML Report / Scripts",
                         ))
                         .clicked()
                     {
-                        self.export_custom_nodes = None;
-                        self.export_open = true;
+                        open_export = true;
                     }
 
                     ui.separator();
-                    let has_sel = !self.selection.is_empty();
-                    let sel_targets = self.selection.items().to_vec();
-                    let primary = self.selection.primary();
                     if ui
                         .add_enabled(has_sel, egui::Button::new("📋"))
                         .on_hover_text(t(
@@ -2390,7 +2422,7 @@ impl MediaStatApp {
                         ))
                         .clicked()
                     {
-                        self.handle_node_action(NodeAction::CopyPaths(sel_targets.clone()), ctx);
+                        copy_paths = true;
                     }
                     if ui
                         .add_enabled(has_sel, egui::Button::new("📂 Exp"))
@@ -2400,7 +2432,7 @@ impl MediaStatApp {
                         ))
                         .clicked()
                     {
-                        self.handle_node_action(NodeAction::RevealInExplorer(sel_targets.clone()), ctx);
+                        reveal_exp = true;
                     }
                     if ui
                         .add_enabled(primary.is_some(), egui::Button::new(">_ PS"))
@@ -2410,9 +2442,7 @@ impl MediaStatApp {
                         ))
                         .clicked()
                     {
-                        if let Some(n) = primary {
-                            open_terminal_at(&self.tree.resolve_path(n), true, false);
-                        }
+                        open_ps = true;
                     }
                     if ui
                         .add_enabled(primary.is_some(), egui::Button::new("ℹ Prop"))
@@ -2422,19 +2452,17 @@ impl MediaStatApp {
                         ))
                         .clicked()
                     {
-                        if let Some(n) = primary {
-                            show_windows_properties(&self.tree.resolve_path(n));
-                        }
+                        open_props = true;
                     }
                     if ui
-                        .add_enabled(has_sel && !self.read_only_locked, egui::Button::new("🗑"))
+                        .add_enabled(has_sel && !read_only, egui::Button::new("🗑"))
                         .on_hover_text(t(
                             "Enviar seleccionado(s) a Papelera (Del)",
                             "Move selected item(s) to Recycle Bin (Del)",
                         ))
                         .clicked()
                     {
-                        self.request_trash_nodes(&sel_targets);
+                        trash_sel = true;
                     }
 
                     ui.separator();
@@ -2446,29 +2474,40 @@ impl MediaStatApp {
                         ))
                         .clicked()
                     {
-                        self.layout_popup.open = !self.layout_popup.open;
+                        toggle_layout = true;
                     }
                     if ui.button(t("⚙ Opciones", "⚙ Settings")).clicked() {
-                        self.options_dialog.open = true;
-                        bring_native_window_to_front(ctx, "options_dialog_window");
+                        open_options = true;
                     }
+                };
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut draw_mode_controls = |ui: &mut Ui, rtl: bool| {
+                    let metric_lbl = match size_metric {
+                        SizeMetric::Logical => t("📐 Lógico", "📐 Logical"),
+                        SizeMetric::AllocatedOnDisk => t("💽 En Disco", "💽 On Disk"),
+                    };
+                    let (lock_lbl, lock_col) = if read_only {
+                        (t("🔒 Solo Lectura", "🔒 Read-Only"), pal.success)
+                    } else {
+                        (t("🔓 Limpieza Activa", "🔓 Cleanup Active"), pal.warning)
+                    };
+                    let theme_lbl = if dark_mode {
+                        t("☀ Claro", "☀ Light")
+                    } else {
+                        t("🌙 Oscuro", "🌙 Dark")
+                    };
+
+                    if rtl {
                         if ui
-                            .button(if self.settings.dark_mode { "☀" } else { "🌙" })
-                            .on_hover_text(t("Cambiar tema", "Toggle theme"))
+                            .button(theme_lbl)
+                            .on_hover_text(t(
+                                "Cambiar al instante entre Tema Oscuro y Tema Claro",
+                                "Instantly toggle between Dark Mode and Light Mode",
+                            ))
                             .clicked()
                         {
-                            self.settings.dark_mode = !self.settings.dark_mode;
-                            apply_visual_theme(ctx, self.settings.dark_mode, self.settings.ui_scale_percent);
+                            toggle_theme = true;
                         }
-
-                        // Corporate Read-Only Safety Lock Toggle
-                        let (lock_lbl, lock_col) = if self.read_only_locked {
-                            (t("🔒 Solo Lectura", "🔒 Read-Only"), Color32::from_rgb(76, 195, 130))
-                        } else {
-                            (t("🔓 Limpieza Activa", "🔓 Cleanup Active"), Color32::from_rgb(245, 120, 65))
-                        };
                         if ui
                             .button(RichText::new(lock_lbl).strong().color(lock_col))
                             .on_hover_text(t(
@@ -2477,47 +2516,177 @@ impl MediaStatApp {
                             ))
                             .clicked()
                         {
-                            self.read_only_locked = !self.read_only_locked;
-                            self.recycle_bin_stats = query_recycle_bin();
+                            toggle_lock = true;
                         }
-
-                        if !self.is_elevated {
+                        if !elevated {
                             if ui
-                                .button(RichText::new("🛡 Admin").color(Color32::from_rgb(245, 195, 75)))
+                                .button(RichText::new("🛡 Admin").strong().color(pal.warning))
                                 .on_hover_text(t(
                                     "Reiniciar elevado como Administrador para habilitar NTFS $MFT y carpetas restringidas",
                                     "Restart elevated as Administrator to enable NTFS $MFT and restricted folders",
                                 ))
                                 .clicked()
                             {
-                                relaunch_as_administrator();
+                                elevate_admin = true;
                             }
                         } else {
-                            ui.label(RichText::new("🛡 ADMIN").small().strong().color(Color32::from_rgb(76, 210, 128)));
+                            ui.label(RichText::new("🛡 ADMIN").small().strong().color(pal.success));
                         }
-
-                        // Metric toggle
-                        let m_lbl = match self.settings.size_metric {
-                            SizeMetric::Logical => t("📐 Lógico", "📐 Logical"),
-                            SizeMetric::AllocatedOnDisk => t("💽 En Disco", "💽 On Disk"),
-                        };
                         if ui
-                            .button(m_lbl)
+                            .button(metric_lbl)
                             .on_hover_text(t(
                                 "Alternar entre Tamaño Lógico y Tamaño Real en Disco",
                                 "Toggle between Logical Size and Allocated Size on Disk",
                             ))
                             .clicked()
                         {
-                            self.settings.size_metric = match self.settings.size_metric {
-                                SizeMetric::Logical => SizeMetric::AllocatedOnDisk,
-                                SizeMetric::AllocatedOnDisk => SizeMetric::Logical,
-                            };
-                            self.treemap.invalidate();
-                            self.largest_files.invalidate();
+                            toggle_metric = true;
                         }
+                    } else {
+                        if ui
+                            .button(metric_lbl)
+                            .on_hover_text(t(
+                                "Alternar entre Tamaño Lógico y Tamaño Real en Disco",
+                                "Toggle between Logical Size and Allocated Size on Disk",
+                            ))
+                            .clicked()
+                        {
+                            toggle_metric = true;
+                        }
+                        if !elevated {
+                            if ui
+                                .button(RichText::new("🛡 Admin").strong().color(pal.warning))
+                                .on_hover_text(t(
+                                    "Reiniciar elevado como Administrador para habilitar NTFS $MFT y carpetas restringidas",
+                                    "Restart elevated as Administrator to enable NTFS $MFT and restricted folders",
+                                ))
+                                .clicked()
+                            {
+                                elevate_admin = true;
+                            }
+                        } else {
+                            ui.label(RichText::new("🛡 ADMIN").small().strong().color(pal.success));
+                        }
+                        if ui
+                            .button(RichText::new(lock_lbl).strong().color(lock_col))
+                            .on_hover_text(t(
+                                "Protege tus servidores SMB contra borrados accidentales. Haz clic para desbloquear/bloquear acciones de limpieza.",
+                                "Protects your SMB servers from accidental deletion. Click to unlock/lock cleanup actions.",
+                            ))
+                            .clicked()
+                        {
+                            toggle_lock = true;
+                        }
+                        if ui
+                            .button(theme_lbl)
+                            .on_hover_text(t(
+                                "Cambiar al instante entre Tema Oscuro y Tema Claro",
+                                "Instantly toggle between Dark Mode and Light Mode",
+                            ))
+                            .clicked()
+                        {
+                            toggle_theme = true;
+                        }
+                    }
+                };
+
+                if wide_toolbar {
+                    ui.horizontal(|ui| {
+                        draw_primary_actions(ui);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            draw_mode_controls(ui, true);
+                        });
                     });
-                });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        draw_primary_actions(ui);
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        draw_mode_controls(ui, false);
+                    });
+                }
+
+                let sel_targets = self.selection.items().to_vec();
+                if open_targets {
+                    self.target_selector.refresh_drives(enumerate_drives());
+                    self.target_selector.open = true;
+                    bring_native_window_to_front(ctx, "target_selector_window");
+                }
+                if rescan_primary {
+                    if let Some(n) = primary {
+                        self.start_rescan_subtree(n, ctx.clone());
+                    }
+                }
+                if toggle_pause {
+                    self.progress.set_paused(!paused);
+                }
+                if cancel_scan {
+                    self.progress.request_cancel();
+                }
+                if load_snap {
+                    self.load_snapshot_dialog(ctx.clone());
+                }
+                if save_snap {
+                    self.save_snapshot_dialog();
+                }
+                if open_export {
+                    self.export_custom_nodes = None;
+                    self.export_open = true;
+                }
+                if copy_paths {
+                    self.handle_node_action(NodeAction::CopyPaths(sel_targets.clone()), ctx);
+                }
+                if reveal_exp {
+                    self.handle_node_action(NodeAction::RevealInExplorer(sel_targets.clone()), ctx);
+                }
+                if open_ps {
+                    if let Some(n) = primary {
+                        open_terminal_at(&self.tree.resolve_path(n), true, false);
+                    }
+                }
+                if open_props {
+                    if let Some(n) = primary {
+                        show_windows_properties(&self.tree.resolve_path(n));
+                    }
+                }
+                if trash_sel {
+                    self.request_trash_nodes(&sel_targets);
+                }
+                if toggle_layout {
+                    self.layout_popup.open = !self.layout_popup.open;
+                    if self.layout_popup.open {
+                        bring_native_window_to_front(ctx, "layout_popup_window");
+                    }
+                }
+                if open_options {
+                    self.options_dialog.open = true;
+                    bring_native_window_to_front(ctx, "options_dialog_window");
+                }
+                if toggle_theme {
+                    self.settings.dark_mode = !self.settings.dark_mode;
+                    apply_visual_theme(
+                        ctx,
+                        self.settings.dark_mode,
+                        self.settings.ui_scale_percent,
+                        true,
+                    );
+                    let _ = self.settings.save();
+                }
+                if toggle_lock {
+                    self.read_only_locked = !self.read_only_locked;
+                    self.recycle_bin_stats = query_recycle_bin();
+                }
+                if elevate_admin {
+                    relaunch_as_administrator();
+                }
+                if toggle_metric {
+                    self.settings.size_metric = match self.settings.size_metric {
+                        SizeMetric::Logical => SizeMetric::AllocatedOnDisk,
+                        SizeMetric::AllocatedOnDisk => SizeMetric::Logical,
+                    };
+                    self.treemap.invalidate();
+                    self.largest_files.invalidate();
+                }
             }
 
             // 3. Live Progress OR Executive KPI Strip
@@ -2526,18 +2695,19 @@ impl MediaStatApp {
                 self.render_live_progress(ui, ctx);
             } else if !self.tree.is_empty() {
                 let s = self.tree.summary();
+                let pal = UiPalette::of(ui);
                 ui.horizontal_wrapped(|ui| {
                     kpi_chip(
                         ui,
                         t("Archivos", "Files"),
                         &format_count(s.total_files),
-                        Color32::from_rgb(130, 185, 240),
+                        pal.info,
                     );
                     kpi_chip(
                         ui,
                         t("Carpetas", "Folders"),
                         &format_count(s.total_dirs),
-                        Color32::from_rgb(155, 195, 235),
+                        pal.accent,
                     );
                     kpi_chip(
                         ui,
@@ -2547,7 +2717,7 @@ impl MediaStatApp {
                             t("En Disco", "On Disk")
                         },
                         &format_bytes(self.tree.size_for_metric(NodeId::ROOT, self.settings.size_metric)),
-                        Color32::from_rgb(115, 200, 240),
+                        pal.teal,
                     );
                     if s.duplicate_groups > 0 {
                         kpi_chip(
@@ -2559,7 +2729,7 @@ impl MediaStatApp {
                                 t("grupos", "groups"),
                                 format_bytes(s.duplicate_reclaimable_bytes)
                             ),
-                            Color32::from_rgb(185, 130, 245),
+                            pal.purple,
                         );
                     }
                     if s.access_denied_count > 0 || s.long_path_count > 0 {
@@ -2567,7 +2737,7 @@ impl MediaStatApp {
                             ui,
                             "SysAdmin",
                             &format!("{} Denied · {} >260", s.access_denied_count, s.long_path_count),
-                            Color32::from_rgb(245, 185, 75),
+                            pal.warning,
                         );
                     }
                 });
@@ -2620,15 +2790,15 @@ impl MediaStatApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 
-    /// Classic WinDirStat Bottom Status Bar
+    /// Classic WinDirStat Bottom Status Bar (responsive truncation so path never collides on narrow windows)
     fn render_status_bar(&self, ctx: &egui::Context) {
         if !self.settings.show_status_bar {
             return;
         }
         egui::TopBottomPanel::bottom("mediastat_statusbar")
-            .exact_height(24.0)
+            .exact_height(26.0)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     let left_txt = if !self.hover_status_text.is_empty() {
                         self.hover_status_text.clone()
                     } else if self.selection.len() > 1 {
@@ -2668,21 +2838,37 @@ impl MediaStatApp {
                         )
                         .into()
                     };
-                    ui.label(RichText::new(left_txt).small().monospace());
+
+                    let show_engine = ui.available_width() >= 680.0;
+                    let right_reserve = if show_engine { 330.0 } else { 110.0 };
+                    let left_max = (ui.available_width() - right_reserve).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_max, ui.available_height()),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&left_txt).small().monospace())
+                                    .truncate(),
+                            )
+                            .on_hover_text(&left_txt);
+                        },
+                    );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {} · {}: {}",
-                                t("RAM árbol", "Tree RAM"),
-                                format_bytes(self.tree.approx_memory_bytes() as u64),
-                                t("Motor", "Engine"),
-                                if self.tree.engine_used.is_empty() { "—" } else { &self.tree.engine_used }
-                            ))
-                            .small()
-                            .weak(),
-                        );
-                        ui.separator();
+                        if show_engine {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {} · {}: {}",
+                                    t("RAM árbol", "Tree RAM"),
+                                    format_bytes(self.tree.approx_memory_bytes() as u64),
+                                    t("Motor", "Engine"),
+                                    if self.tree.engine_used.is_empty() { "—" } else { &self.tree.engine_used }
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                            ui.separator();
+                        }
                         let lock_txt = if self.read_only_locked {
                             t("🔒 Solo Lectura", "🔒 Read-Only")
                         } else {
@@ -2696,73 +2882,145 @@ impl MediaStatApp {
 
     /// Render the Visualization Pane (Treemap Cushion / Sunburst / Flame Graph) inside any panel.
     fn render_visualization_contents(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        ui.horizontal_wrapped(|ui| {
-            for vk in [
-                VisualizationKind::Treemap,
-                VisualizationKind::Sunburst,
-                VisualizationKind::FlameGraph,
-            ] {
+        let wide_viz = ui.available_width() >= 960.0;
+        let (dock_icon, dock_tip) = if self.settings.float_visualization {
+            (
+                "↙",
+                t(
+                    "Acoplar panel de Visualización al layout principal",
+                    "Dock Visualization panel back to main layout",
+                ),
+            )
+        } else {
+            (
+                "↗",
+                t(
+                    "Desacoplar Visualización como ventana libre del SO",
+                    "Detach Visualization as a free OS window",
+                ),
+            )
+        };
+
+        // Breadcrumbs chain
+        let mut chain = Vec::new();
+        let mut cur = self.treemap.root_node;
+        while cur.is_some() && cur != NodeId::ROOT && cur.index() < self.tree.len() {
+            chain.push(cur);
+            cur = self.tree.parents[cur.index()];
+        }
+        chain.reverse();
+
+        let mut next_viz = self.settings.visualization_kind;
+        let mut next_root = self.treemap.root_node;
+        let mut toggle_dock = false;
+        let mut next_color_mode = self.settings.treemap.color_mode;
+        let mut next_palette: Option<VizColorPalette> = None;
+
+        if wide_viz {
+            ui.horizontal(|ui| {
+                for vk in [
+                    VisualizationKind::Treemap,
+                    VisualizationKind::Sunburst,
+                    VisualizationKind::FlameGraph,
+                ] {
+                    if ui.selectable_label(next_viz == vk, vk.label()).clicked() {
+                        next_viz = vk;
+                    }
+                }
+                ui.separator();
                 if ui
-                    .selectable_label(self.settings.visualization_kind == vk, vk.label())
+                    .selectable_label(next_root == NodeId::ROOT, t("Raíz", "Root"))
                     .clicked()
                 {
-                    self.settings.visualization_kind = vk;
+                    next_root = NodeId::ROOT;
                 }
-            }
-            ui.separator();
-
-            // Breadcrumbs
-            let mut chain = Vec::new();
-            let mut cur = self.treemap.root_node;
-            while cur.is_some() && cur != NodeId::ROOT && cur.index() < self.tree.len() {
-                chain.push(cur);
-                cur = self.tree.parents[cur.index()];
-            }
-            chain.reverse();
-
-            if ui
-                .selectable_label(self.treemap.root_node == NodeId::ROOT, t("Raíz", "Root"))
-                .clicked()
-            {
-                self.treemap.root_node = NodeId::ROOT;
-                self.treemap.invalidate();
-            }
-            for &crumb in &chain {
-                ui.label("›");
-                if ui
-                    .selectable_label(self.treemap.root_node == crumb, self.tree.name(crumb))
-                    .clicked()
-                {
-                    self.treemap.root_node = crumb;
-                    self.treemap.invalidate();
-                }
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (dock_icon, dock_tip) = if self.settings.float_visualization {
-                    (
-                        "📌",
-                        t(
-                            "Acoplar panel de Visualización al layout principal",
-                            "Dock Visualization panel back to main layout",
-                        ),
-                    )
-                } else {
-                    (
-                        "🗗",
-                        t(
-                            "Desacoplar Visualización como subventana flotante movible",
-                            "Detach Visualization as a free-floating window",
-                        ),
-                    )
-                };
-                if ui.small_button(dock_icon).on_hover_text(dock_tip).clicked() {
-                    self.settings.float_visualization = !self.settings.float_visualization;
-                    self.treemap.invalidate();
+                for &crumb in &chain {
+                    ui.label("›");
+                    if ui
+                        .selectable_label(next_root == crumb, self.tree.name(crumb))
+                        .clicked()
+                    {
+                        next_root = crumb;
+                    }
                 }
 
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(dock_icon).on_hover_text(dock_tip).clicked() {
+                        toggle_dock = true;
+                    }
+                    egui::ComboBox::from_id_salt("viz_palette_quick")
+                        .width(104.0)
+                        .selected_text(format!("🎨 {}", self.settings.treemap.color_palette.short_label()))
+                        .show_ui(ui, |ui| {
+                            for pal in VizColorPalette::ALL {
+                                if ui
+                                    .selectable_label(self.settings.treemap.color_palette == pal, pal.label())
+                                    .on_hover_text(pal.description())
+                                    .clicked()
+                                {
+                                    next_palette = Some(pal);
+                                }
+                            }
+                        });
+                    for mode in [
+                        VizColorMode::FileAge,
+                        VizColorMode::ByCategory,
+                        VizColorMode::ByExtension,
+                    ] {
+                        if ui.selectable_label(next_color_mode == mode, mode.label()).clicked() {
+                            next_color_mode = mode;
+                        }
+                    }
+                });
+            });
+        } else {
+            // Compact responsive 2-row header so nothing ever clips off the left side on narrow panes
+            ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for vk in [
+                        VisualizationKind::Treemap,
+                        VisualizationKind::Sunburst,
+                        VisualizationKind::FlameGraph,
+                    ] {
+                        if ui.selectable_label(next_viz == vk, vk.label()).clicked() {
+                            next_viz = vk;
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .selectable_label(next_root == NodeId::ROOT, t("Raíz", "Root"))
+                        .clicked()
+                    {
+                        next_root = NodeId::ROOT;
+                    }
+                    for &crumb in &chain {
+                        ui.label("›");
+                        if ui
+                            .selectable_label(next_root == crumb, self.tree.name(crumb))
+                            .clicked()
+                        {
+                            next_root = crumb;
+                        }
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(dock_icon).on_hover_text(dock_tip).clicked() {
+                        toggle_dock = true;
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                for mode in [
+                    VizColorMode::ByExtension,
+                    VizColorMode::ByCategory,
+                    VizColorMode::FileAge,
+                ] {
+                    if ui.selectable_label(next_color_mode == mode, mode.label()).clicked() {
+                        next_color_mode = mode;
+                    }
+                }
                 egui::ComboBox::from_id_salt("viz_palette_quick")
-                    .width(96.0)
+                    .width(104.0)
                     .selected_text(format!("🎨 {}", self.settings.treemap.color_palette.short_label()))
                     .show_ui(ui, |ui| {
                         for pal in VizColorPalette::ALL {
@@ -2771,28 +3029,33 @@ impl MediaStatApp {
                                 .on_hover_text(pal.description())
                                 .clicked()
                             {
-                                self.settings.treemap.color_palette = pal;
-                                self.settings.treemap.custom_volume_colors = None;
-                                self.treemap.invalidate();
+                                next_palette = Some(pal);
                             }
                         }
                     });
-
-                for mode in [
-                    VizColorMode::FileAge,
-                    VizColorMode::ByCategory,
-                    VizColorMode::ByExtension,
-                ] {
-                    if ui
-                        .selectable_label(self.settings.treemap.color_mode == mode, mode.label())
-                        .clicked()
-                    {
-                        self.settings.treemap.color_mode = mode;
-                        self.treemap.invalidate();
-                    }
-                }
             });
-        });
+        }
+
+        if next_viz != self.settings.visualization_kind {
+            self.settings.visualization_kind = next_viz;
+        }
+        if next_root != self.treemap.root_node {
+            self.treemap.root_node = next_root;
+            self.treemap.invalidate();
+        }
+        if toggle_dock {
+            self.settings.float_visualization = !self.settings.float_visualization;
+            self.treemap.invalidate();
+        }
+        if next_color_mode != self.settings.treemap.color_mode {
+            self.settings.treemap.color_mode = next_color_mode;
+            self.treemap.invalidate();
+        }
+        if let Some(pal) = next_palette {
+            self.settings.treemap.color_palette = pal;
+            self.settings.treemap.custom_volume_colors = None;
+            self.treemap.invalidate();
+        }
 
         if self.settings.treemap.show_color_legend {
             self.render_color_legend(ui);
@@ -2818,13 +3081,12 @@ impl MediaStatApp {
                     ui,
                     &self.tree,
                     self.treemap.root_node,
-                    self.selection.primary(),
-                    &self.settings.treemap,
-                    self.settings.size_metric,
-                    self.settings.show_free_space,
-                    self.settings.show_unknown_space,
+                    &mut self.selection,
+                    self.right_panel.highlighted_ext_id,
+                    &self.settings,
+                    self.read_only_locked,
                 ) {
-                    self.handle_viz_action(act);
+                    self.handle_viz_action(act, ctx);
                 }
             }
             VisualizationKind::FlameGraph => {
@@ -2832,13 +3094,12 @@ impl MediaStatApp {
                     ui,
                     &self.tree,
                     self.treemap.root_node,
-                    self.selection.primary(),
-                    &self.settings.treemap,
-                    self.settings.size_metric,
-                    self.settings.show_free_space,
-                    self.settings.show_unknown_space,
+                    &mut self.selection,
+                    self.right_panel.highlighted_ext_id,
+                    &self.settings,
+                    self.read_only_locked,
                 ) {
-                    self.handle_viz_action(act);
+                    self.handle_viz_action(act, ctx);
                 }
             }
             VisualizationKind::Treemap => {
@@ -2928,9 +3189,13 @@ impl MediaStatApp {
         });
     }
 
-    fn handle_viz_action(&mut self, act: VizAction) {
+    fn handle_viz_action(&mut self, act: VizAction, ctx: &egui::Context) {
         match act {
             VizAction::Select(nid) => self.select_node_and_sync(nid, true),
+            VizAction::ToggleSelect(nid) => {
+                self.selection.toggle(nid);
+                self.right_panel.active_tab = RightTab::Inspector;
+            }
             VizAction::ZoomInto(nid) => {
                 self.treemap.root_node = nid;
                 self.treemap.invalidate();
@@ -2938,11 +3203,14 @@ impl MediaStatApp {
             VizAction::ZoomOut => {
                 if self.treemap.root_node != NodeId::ROOT {
                     let p = self.tree.parents[self.treemap.root_node.index()];
-                    self.treemap.root_node = if p.is_some() { p } else { NodeId::ROOT };
+                    let next = if p.is_some() { p } else { NodeId::ROOT };
+                    let eff_top = crate::sunburst::effective_viz_root(&self.tree, NodeId::ROOT);
+                    self.treemap.root_node = if next == eff_top { NodeId::ROOT } else { next };
                     self.treemap.invalidate();
                 }
             }
             VizAction::HoverText(txt) => self.hover_status_text = txt,
+            VizAction::Node(na) => self.handle_node_action(na, ctx),
         }
     }
 
@@ -3206,24 +3474,21 @@ impl MediaStatApp {
         }
     }
 
-    /// Render the main 9-Tab Workspace (All 7 WinDirStat 2.10 Tabs + MediaStat Uncompressed + SysAdmin Audit).
+    /// Render the main 8-Tab Workspace (Directory Tree, Largest, Duplicates, Search, Watcher, Permissions, Costs, Audit).
     fn render_main_tabs_contents(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let pal = UiPalette::of(ui);
         if let Some((msg, is_err, ts)) = &self.toast {
             if ts.elapsed().as_secs() < 8 {
-                let col = if *is_err {
-                    Color32::from_rgb(230, 80, 80)
-                } else {
-                    Color32::from_rgb(76, 195, 130)
-                };
+                let col = if *is_err { pal.danger } else { pal.success };
                 egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 35))
-                    .stroke(Stroke::new(1.0_f32, col))
+                    .fill(pal.chip_fill(col))
+                    .stroke(pal.chip_stroke(col))
                     .corner_radius(4.0)
-                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(msg).color(col));
+                        ui.label(RichText::new(msg).strong().color(col));
                     });
-                ui.add_space(3.0);
+                ui.add_space(4.0);
             }
         }
 
@@ -3240,7 +3505,7 @@ impl MediaStatApp {
                 MainTab::Duplicates,
                 format!(
                     "{} ({})",
-                    t("🧬 Duplicados", "🧬 Duplicates"),
+                    t("⧉ Duplicados", "⧉ Duplicates"),
                     format_count(sum.duplicate_groups)
                 ),
             );
@@ -3281,44 +3546,57 @@ impl MediaStatApp {
         }
 
         if self.tree.is_empty() && !self.scanning {
-            ui.vertical_centered(|ui| {
-                ui.add_space(55.0);
-                ui.heading(t(
-                    "MediaStat v0.3 — Analizador de Espacio en Disco estilo WinDirStat + Búsqueda Avanzada & SysAdmin",
-                    "MediaStat v0.3 — WinDirStat-Style Disk Space Analyzer + Advanced Search & SysAdmin",
-                ));
-                ui.add_space(8.0);
-                ui.label(t(
-                    "Motor nativo NtQueryDirectoryFile / NTFS $MFT multihilo, deduplicación de Hardlinks NTFS, Cushion 3D exacto con 18 colores, 12 layouts, ventanas libres y buscador avanzado.",
-                    "Multi-threaded native NtQueryDirectoryFile / NTFS $MFT engine, NTFS hardlink deduplication, exact 18-color 3D Cushion, 12 layouts, free OS windows, and advanced search.",
-                ));
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(t(
-                            "🖴 Seleccionar Unidades / Carpetas...",
-                            "🖴 Select Drives / Folders...",
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let top_pad = ((ui.available_height() - 180.0) * 0.35).clamp(16.0, 72.0);
+                ui.add_space(top_pad);
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(ui.available_width().min(660.0));
+                    ui.heading(t(
+                        "MediaStat v0.3 — Analizador de Espacio en Disco estilo WinDirStat",
+                        "MediaStat v0.3 — WinDirStat-Style Disk Space Analyzer",
+                    ));
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(t(
+                                "Motor nativo NtQueryDirectoryFile / NTFS $MFT multihilo, deduplicación de Hardlinks NTFS, Cushion 3D exacto con 18 colores, 12 layouts, ventanas libres y buscador avanzado.",
+                                "Multi-threaded native NtQueryDirectoryFile / NTFS $MFT engine, NTFS hardlink deduplication, exact 18-color 3D Cushion, 12 layouts, free OS windows, and advanced search.",
+                            ))
+                            .weak(),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(18.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let primary_btn = egui::Button::new(
+                            RichText::new(t(
+                                "📂 Seleccionar Unidades / Carpetas...",
+                                "📂 Select Drives / Folders...",
+                            ))
+                            .strong()
+                            .color(pal.primary_btn_text),
+                        )
+                        .fill(pal.primary_btn_fill)
+                        .min_size(egui::vec2(220.0, 32.0));
+                        if ui.add(primary_btn).clicked() {
+                            self.target_selector.open = true;
+                            bring_native_window_to_front(ctx, "target_selector_window");
+                        }
+                        let secondary_btn = egui::Button::new(t(
+                            "📄 Abrir Snapshot (.mstat / .csv)",
+                            "📄 Open Snapshot (.mstat / .csv)",
                         ))
-                        .clicked()
-                    {
-                        self.target_selector.open = true;
-                        bring_native_window_to_front(ctx, "target_selector_window");
-                    }
-                    if ui
-                        .button(t(
-                            "📂 Abrir Snapshot (.mstat / .csv)",
-                            "📂 Open Snapshot (.mstat / .csv)",
-                        ))
-                        .clicked()
-                    {
-                        self.load_snapshot_dialog(ctx.clone());
-                    }
+                        .min_size(egui::vec2(200.0, 32.0));
+                        if ui.add(secondary_btn).clicked() {
+                            self.load_snapshot_dialog(ctx.clone());
+                        }
+                    });
                 });
             });
             return;
         }
 
-        // Contextual Selection Action Bar (shows live summary + Copy + Full Actions Menu for 1 or N items)
+        // Contextual Selection Action Bar (uniform button heights, responsive wrap, WCAG contrast)
         if !self.selection.is_empty()
             && !matches!(
                 self.main_tab,
@@ -3331,19 +3609,18 @@ impl MediaStatApp {
                 let visible_for_menu = self.current_tab_visible_nodes();
                 let mut bar_action: Option<NodeAction> = None;
                 let accent = if stats.total_items > 1 {
-                    Color32::from_rgb(76, 166, 255)
+                    pal.accent
                 } else {
-                    Color32::from_rgb(120, 155, 190)
+                    pal.info
                 };
                 egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 22))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110),
-                    ))
-                    .corner_radius(4.0)
-                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .fill(pal.chip_fill(accent))
+                    .stroke(pal.chip_stroke(accent))
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(7.0, 2.5);
+                        ui.spacing_mut().interact_size.y = 22.0;
                         ui.horizontal_wrapped(|ui| {
                             if let Some(single_id) = stats.single_node {
                                 let icon = if self.tree.is_dir(single_id) { "📁" } else { "📄" };
@@ -3353,7 +3630,6 @@ impl MediaStatApp {
                                         self.tree.name(single_id),
                                         format_bytes(stats.logical_bytes)
                                     ))
-                                    .small()
                                     .strong(),
                                 );
                             } else {
@@ -3371,15 +3647,14 @@ impl MediaStatApp {
                                         format_bytes(stats.allocated_bytes),
                                         t("en disco", "on disk"),
                                     ))
-                                    .small()
                                     .strong()
-                                    .color(Color32::from_rgb(130, 205, 255)),
+                                    .color(accent),
                                 );
                             }
 
                             ui.separator();
                             if ui
-                                .small_button(if stats.total_items > 1 {
+                                .button(if stats.total_items > 1 {
                                     format!(
                                         "📋 {} ({})",
                                         t("Copiar rutas", "Copy paths"),
@@ -3394,7 +3669,7 @@ impl MediaStatApp {
                             }
 
                             ui.menu_button(
-                                RichText::new(t("⚡ Acciones ▾", "⚡ Actions ▾")).small().strong(),
+                                RichText::new(t("⚡ Acciones ▾", "⚡ Actions ▾")).strong(),
                                 |ui| {
                                     if let Some(act) = show_node_actions_menu(
                                         ui,
@@ -3412,10 +3687,7 @@ impl MediaStatApp {
                                 },
                             );
 
-                            if ui
-                                .small_button(t("📤 Exportar", "📤 Export"))
-                                .clicked()
-                            {
+                            if ui.button(t("📤 Exportar", "📤 Export")).clicked() {
                                 bar_action = Some(NodeAction::ExportNodes(targets.clone()));
                             }
 
@@ -3423,9 +3695,7 @@ impl MediaStatApp {
                                 && ui
                                     .add_enabled(
                                         !self.read_only_locked,
-                                        egui::Button::new(
-                                            RichText::new(t("🗑 Papelera", "🗑 Trash")).small(),
-                                        ),
+                                        egui::Button::new(t("🗑 Papelera", "🗑 Trash")),
                                     )
                                     .on_disabled_hover_text(t(
                                         "Desbloquea 🔒 Solo Lectura en la barra superior",
@@ -3436,18 +3706,16 @@ impl MediaStatApp {
                                 bar_action = Some(NodeAction::TrashNodes(targets.clone()));
                             }
 
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button(t("✕ Limpiar", "✕ Clear"))
-                                    .on_hover_text(t("Limpiar selección (Esc)", "Clear selection (Esc)"))
-                                    .clicked()
-                                {
-                                    bar_action = Some(NodeAction::ClearSelection);
-                                }
-                            });
+                            if ui
+                                .button(t("✕ Limpiar", "✕ Clear"))
+                                .on_hover_text(t("Limpiar selección (Esc)", "Clear selection (Esc)"))
+                                .clicked()
+                            {
+                                bar_action = Some(NodeAction::ClearSelection);
+                            }
                         });
                     });
-                ui.add_space(3.0);
+                ui.add_space(4.0);
                 if let Some(act) = bar_action {
                     self.handle_node_action(act, ctx);
                 }
@@ -3489,6 +3757,7 @@ impl MediaStatApp {
                 );
             }
             MainTab::Search => {
+                let prev_search_gen = self.search_view.search_generation;
                 pending_node_action = self.search_view.show(
                     ui,
                     &self.tree,
@@ -3496,6 +3765,11 @@ impl MediaStatApp {
                     &mut self.settings,
                     self.read_only_locked,
                 );
+                if self.search_view.search_generation != prev_search_gen {
+                    self.right_panel.active_tab = RightTab::Extensions;
+                    self.right_panel.force_global_extensions = false;
+                    self.settings.show_extensions_panel = true;
+                }
             }
             MainTab::Watcher => {}
             MainTab::Permissions => {
@@ -3534,7 +3808,12 @@ impl MediaStatApp {
         if (self.selection.primary() != prev_primary || self.selection.len() != prev_len)
             && !self.selection.is_empty()
         {
-            self.right_panel.active_tab = RightTab::Inspector;
+            let keep_search_extensions = self.main_tab == MainTab::Search
+                && self.right_panel.active_tab == RightTab::Extensions
+                && self.selection.len() > 1;
+            if !keep_search_extensions {
+                self.right_panel.active_tab = RightTab::Inspector;
+            }
             if self.main_tab != MainTab::DirectoryTree && self.selection.len() == 1 {
                 if let Some(nid) = self.selection.primary() {
                     self.tree_view.reveal_and_scroll(&self.tree, nid);
@@ -3558,11 +3837,11 @@ impl MediaStatApp {
             NativeWindowConfig {
                 id: "export_modal_window",
                 title: t(
-                    "MediaStat — Exportar Resultados (CSV, JSON, HTML o Scripts)",
-                    "MediaStat — Export Results (CSV, JSON, HTML or Scripts)",
+                    "MediaStat — Exportar Resultados (Excel .xlsx, CSV, JSON, HTML o Scripts)",
+                    "MediaStat — Export Results (Excel .xlsx, CSV, JSON, HTML or Scripts)",
                 ),
-                default_size: [460.0, 390.0],
-                min_size: [380.0, 320.0],
+                default_size: [490.0, 425.0],
+                min_size: [400.0, 350.0],
                 resizable: true,
                 always_on_top: false,
             },
@@ -3571,6 +3850,7 @@ impl MediaStatApp {
                 ui.label(t("Formato de salida:", "Output format:"));
                 ui.add_space(4.0);
                 for fmt in [
+                    ExportFormat::Xlsx,
                     ExportFormat::ExecutiveHtml,
                     ExportFormat::Csv,
                     ExportFormat::Json,
@@ -3580,6 +3860,17 @@ impl MediaStatApp {
                     ExportFormat::PowerShellQuarantine,
                 ] {
                     ui.radio_value(&mut self.export_format, fmt, fmt.label());
+                }
+                if self.export_format == ExportFormat::Xlsx {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(t(
+                            "Genera 3 hojas (Archivos, Extensiones y Resumen) con Tablas Excel, AutoFiltro, fechas nativas y tamaños numéricos con formato TB/GB/MB/KB/B ordenables y sumables.",
+                            "Generates 3 sheets (Files, Extensions, Summary) with Excel Tables, AutoFilter, native dates, and sortable/summable numeric TB/GB/MB/KB/B sizes.",
+                        ))
+                        .small()
+                        .weak(),
+                    );
                 }
                 ui.add_space(6.0);
                 if self.export_custom_nodes.is_none() {
@@ -3602,21 +3893,34 @@ impl MediaStatApp {
                             )
                         ))
                         .small()
-                        .color(Color32::from_rgb(130, 195, 240)),
+                        .strong()
+                        .color(UiPalette::of(ui).info),
                     );
                 }
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
+                    let pal = UiPalette::of(ui);
                     if ui
-                        .button(t(
-                            "💾 Elegir destino y exportar...",
-                            "💾 Choose destination & export...",
-                        ))
+                        .add(
+                            egui::Button::new(
+                                RichText::new(t(
+                                    "💾 Elegir destino y exportar...",
+                                    "💾 Choose destination & export...",
+                                ))
+                                .strong()
+                                .color(pal.primary_btn_text),
+                            )
+                            .fill(pal.primary_btn_fill)
+                            .min_size(egui::vec2(210.0, 30.0)),
+                        )
                         .clicked()
                     {
                         trigger_export = true;
                     }
-                    if ui.button(t("Cerrar", "Close")).clicked() {
+                    if ui
+                        .add(egui::Button::new(t("Cerrar", "Close")).min_size(egui::vec2(84.0, 30.0)))
+                        .clicked()
+                    {
                         *close_now = true;
                     }
                 });
@@ -3752,10 +4056,10 @@ impl MediaStatApp {
                                         "items bypassing the Recycle Bin."
                                     )
                                 )
-                            })
-                            .strong()
-                            .color(Color32::from_rgb(240, 80, 80)),
-                        );
+                        })
+                        .strong()
+                        .color(UiPalette::of(ui).danger),
+                    );
                         ui.add_space(4.0);
                         render_confirm_paths_preview(ui, items.iter().map(|(_, p, _)| p.as_path()));
                         let dirs_cnt = items.iter().filter(|(_, _, d)| *d).count();
@@ -3834,7 +4138,7 @@ impl MediaStatApp {
                                 "Disable Windows hibernation (powercfg /h off)?",
                             ))
                             .strong()
-                            .color(Color32::from_rgb(245, 185, 75)),
+                            .color(UiPalette::of(ui).warning),
                         );
                         ui.label(t(
                             "Esto eliminará C:\\hiberfil.sys y desactivará el Inicio Rápido (Fast Startup).",
@@ -3844,18 +4148,25 @@ impl MediaStatApp {
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
+                    let pal = UiPalette::of(ui);
                     if ui
-                        .button(
-                            RichText::new(t("✓ Confirmar y Ejecutar", "✓ Confirm & Execute"))
-                                .strong()
-                                .color(Color32::from_rgb(245, 110, 80)),
+                        .add(
+                            egui::Button::new(
+                                RichText::new(t("✓ Confirmar y Ejecutar", "✓ Confirm & Execute"))
+                                    .strong()
+                                    .color(pal.danger),
+                            )
+                            .min_size(egui::vec2(175.0, 30.0)),
                         )
                         .clicked()
                     {
                         confirmed = true;
                         *close_now = true;
                     }
-                    if ui.button(t("Cancelar", "Cancel")).clicked() {
+                    if ui
+                        .add(egui::Button::new(t("Cancelar", "Cancel")).min_size(egui::vec2(88.0, 30.0)))
+                        .clicked()
+                    {
                         cancelled = true;
                         *close_now = true;
                     }
@@ -4162,6 +4473,18 @@ impl MediaStatApp {
 
     fn render_right_panel(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut float_ext = self.settings.float_extensions_panel;
+        let search_scope =
+            if self.main_tab == MainTab::Search && self.search_view.has_executed_search {
+                Some(ExtensionsScope {
+                    entries: &self.search_view.matched_extensions,
+                    total_logical_bytes: self.search_view.total_logical_bytes,
+                    total_allocated_bytes: self.search_view.total_allocated_bytes,
+                    total_files: self.search_view.total_files_matched,
+                    filter_summary: self.search_view.active_filter_summary(&self.tree),
+                })
+            } else {
+                None
+            };
         let act = self.right_panel.show(
             ui,
             ctx,
@@ -4171,6 +4494,7 @@ impl MediaStatApp {
             &self.settings,
             self.read_only_locked,
             &mut float_ext,
+            search_scope,
         );
         self.settings.float_extensions_panel = float_ext;
         if let Some(act) = act {
@@ -4179,6 +4503,25 @@ impl MediaStatApp {
                     self.main_tab = MainTab::Search;
                     self.search_view
                         .search_for_extension(&ext, &self.tree, &mut self.settings);
+                    self.right_panel.active_tab = RightTab::Extensions;
+                    self.right_panel.force_global_extensions = false;
+                }
+                RightPanelAction::FilterSearchByExtension(ext) => {
+                    self.main_tab = MainTab::Search;
+                    self.search_view
+                        .narrow_to_extension(&ext, &self.tree, &mut self.settings);
+                    self.right_panel.active_tab = RightTab::Extensions;
+                    self.right_panel.force_global_extensions = false;
+                }
+                RightPanelAction::CopyExtensionsTsv(tsv) => {
+                    ctx.copy_text(tsv);
+                    self.set_toast(
+                        t(
+                            "Tabla de extensiones copiada (TSV para Excel)",
+                            "Extensions table copied (TSV for Excel)",
+                        ),
+                        false,
+                    );
                 }
                 RightPanelAction::Node(na) => {
                     self.handle_node_action(na, ctx);
@@ -4201,7 +4544,12 @@ impl MediaStatApp {
         show_ext_docked: bool,
         show_viz_docked: bool,
     ) {
-        let screen = ctx.screen_rect();
+        // Use LIVE remaining viewport area (after top menu/toolbar and bottom status bar)
+        // and apply dynamic proportional max_width / max_height bounds on EVERY frame so
+        // resizing the window smaller NEVER crushes the central panel.
+        let avail = ctx.available_rect();
+        let usable_w = avail.width().max(320.0);
+        let usable_h = avail.height().max(240.0);
         let layout = self.settings.layout;
         let def = layout.def();
         let tag = format!("{layout:?}");
@@ -4227,49 +4575,46 @@ impl MediaStatApp {
                 1.0 - def.ratio
             };
             let id = format!("l_{tag}_outer_{standalone:?}");
+            let max_outer_h = (usable_h * 0.62).max(115.0);
+            let max_outer_w = (usable_w * 0.58).max(180.0);
             match (def.orientation, def.sub_pane) {
                 (LayoutAxis::Horizontal, 0) => {
                     egui::TopBottomPanel::bottom(id)
                         .resizable(true)
-                        .default_height((screen.height() * frac).clamp(130.0, 520.0))
-                        .min_height(120.0)
+                        .default_height((usable_h * frac).clamp(110.0, max_outer_h))
+                        .height_range(100.0..=max_outer_h)
                         .show(ctx, |ui| self.render_pane(standalone, ui, ctx));
                 }
                 (LayoutAxis::Horizontal, _) => {
                     egui::TopBottomPanel::top(id)
                         .resizable(true)
-                        .default_height((screen.height() * frac).clamp(130.0, 520.0))
-                        .min_height(120.0)
+                        .default_height((usable_h * frac).clamp(110.0, max_outer_h))
+                        .height_range(100.0..=max_outer_h)
                         .show(ctx, |ui| self.render_pane(standalone, ui, ctx));
                 }
                 (LayoutAxis::Vertical, 0) => {
                     egui::SidePanel::right(id)
                         .resizable(true)
-                        .default_width((screen.width() * frac).clamp(220.0, 820.0))
-                        .min_width(200.0)
+                        .default_width((usable_w * frac).clamp(180.0, max_outer_w))
+                        .width_range(160.0..=max_outer_w)
                         .show(ctx, |ui| self.render_pane(standalone, ui, ctx));
                 }
                 (LayoutAxis::Vertical, _) => {
                     egui::SidePanel::left(id)
                         .resizable(true)
-                        .default_width((screen.width() * frac).clamp(220.0, 820.0))
-                        .min_width(200.0)
+                        .default_width((usable_w * frac).clamp(180.0, max_outer_w))
+                        .width_range(160.0..=max_outer_w)
                         .show(ctx, |ui| self.render_pane(standalone, ui, ctx));
                 }
             }
         }
 
-        // 2. Inner split for nested pair `(n0, n1)`
-        let avail_w = if def.orientation == LayoutAxis::Vertical && is_docked(standalone) {
-            screen.width() * if def.sub_pane == 0 { def.ratio } else { 1.0 - def.ratio }
-        } else {
-            screen.width()
-        };
-        let avail_h = if def.orientation == LayoutAxis::Horizontal && is_docked(standalone) {
-            screen.height() * if def.sub_pane == 0 { def.ratio } else { 1.0 - def.ratio }
-        } else {
-            screen.height()
-        };
+        // 2. Inner split for nested pair `(n0, n1)` using live remaining rect after outer split
+        let rem = ctx.available_rect();
+        let avail_w = rem.width().max(260.0);
+        let avail_h = rem.height().max(180.0);
+        let max_inner_w = (avail_w * 0.58).max(170.0);
+        let max_inner_h = (avail_h * 0.62).max(110.0);
 
         match (is_docked(n0), is_docked(n1)) {
             (true, true) => {
@@ -4281,15 +4626,15 @@ impl MediaStatApp {
                         LayoutAxis::Vertical => {
                             egui::SidePanel::right(id)
                                 .resizable(true)
-                                .default_width((avail_w * frac).clamp(220.0, 760.0))
-                                .min_width(180.0)
+                                .default_width((avail_w * frac).clamp(170.0, max_inner_w))
+                                .width_range(160.0..=max_inner_w)
                                 .show(ctx, |ui| self.render_pane(n1, ui, ctx));
                         }
                         LayoutAxis::Horizontal => {
                             egui::TopBottomPanel::bottom(id)
                                 .resizable(true)
-                                .default_height((avail_h * frac).clamp(140.0, 480.0))
-                                .min_height(120.0)
+                                .default_height((avail_h * frac).clamp(105.0, max_inner_h))
+                                .height_range(100.0..=max_inner_h)
                                 .show(ctx, |ui| self.render_pane(n1, ui, ctx));
                         }
                     }
@@ -4301,15 +4646,15 @@ impl MediaStatApp {
                         LayoutAxis::Vertical => {
                             egui::SidePanel::left(id)
                                 .resizable(true)
-                                .default_width((avail_w * frac).clamp(220.0, 760.0))
-                                .min_width(180.0)
+                                .default_width((avail_w * frac).clamp(170.0, max_inner_w))
+                                .width_range(160.0..=max_inner_w)
                                 .show(ctx, |ui| self.render_pane(n0, ui, ctx));
                         }
                         LayoutAxis::Horizontal => {
                             egui::TopBottomPanel::top(id)
                                 .resizable(true)
-                                .default_height((avail_h * frac).clamp(140.0, 480.0))
-                                .min_height(120.0)
+                                .default_height((avail_h * frac).clamp(105.0, max_inner_h))
+                                .height_range(100.0..=max_inner_h)
                                 .show(ctx, |ui| self.render_pane(n0, ui, ctx));
                         }
                     }
@@ -4331,10 +4676,21 @@ impl MediaStatApp {
 }
 
 impl eframe::App for MediaStatApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.hover_status_text.clear();
         self.poll_background();
         self.handle_shortcuts(ctx);
+
+        // Invalidate Treemap immediately when the user resizes/maximizes/restores the window
+        let screen_sz = ctx.screen_rect().size();
+        if (screen_sz - self.last_screen_size).length_sq() > 1.0 {
+            self.last_screen_size = screen_sz;
+            self.treemap.invalidate();
+        }
 
         // Defer opening the Target Selector until ROOT has painted & become visible on Windows,
         // so the Target Selector always spawns centered and strictly IN FRONT of the main window.
@@ -4371,7 +4727,7 @@ impl eframe::App for MediaStatApp {
                         "MediaStat — 🗺 Visualization (Treemap / Sunburst / Flame Graph)",
                     ),
                     default_size: [900.0, 520.0],
-                    min_size: [380.0, 240.0],
+                    min_size: [360.0, 240.0],
                     resizable: true,
                     always_on_top: false,
                 },
@@ -4394,7 +4750,7 @@ impl eframe::App for MediaStatApp {
                         "MediaStat — 🎨 Extensions & Inspector",
                     ),
                     default_size: [440.0, 620.0],
-                    min_size: [280.0, 280.0],
+                    min_size: [260.0, 260.0],
                     resizable: true,
                     always_on_top: false,
                 },
@@ -4438,7 +4794,13 @@ impl eframe::App for MediaStatApp {
             self.treemap.invalidate();
         }
         if opt_res.theme_or_scale_changed {
-            apply_visual_theme(ctx, self.settings.dark_mode, self.settings.ui_scale_percent);
+            apply_visual_theme(
+                ctx,
+                self.settings.dark_mode,
+                self.settings.ui_scale_percent,
+                true,
+            );
+            let _ = self.settings.save();
         }
         if opt_res.saved {
             self.set_toast(t("Configuración guardada", "Settings saved"), false);
@@ -4497,9 +4859,10 @@ fn collect_subtree_files(tree: &ScanTree, root: NodeId) -> Vec<NodeId> {
 
 /// Iconic animated WinDirStat Pac-Man progress indicator drawn vectorially in `egui`.
 fn draw_pacman_widget(ui: &mut Ui, elapsed_secs: f32) {
+    let pal = UiPalette::of(ui);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(76.0, 18.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(18, 22, 28));
+    painter.rect_filled(rect, 4.0, if pal.dark { Color32::from_rgb(18, 22, 28) } else { Color32::from_rgb(38, 46, 60) });
 
     let period = 2.4_f32;
     let t = (elapsed_secs % period) / period;
@@ -4538,35 +4901,17 @@ fn draw_pacman_widget(ui: &mut Ui, elapsed_secs: f32) {
 }
 
 fn kpi_chip(ui: &mut egui::Ui, title: &str, value: &str, accent: Color32) {
+    let pal = UiPalette::of(ui);
     egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24))
-        .stroke(Stroke::new(
-            1.0_f32,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110),
-        ))
+        .fill(pal.chip_fill(accent))
+        .stroke(pal.chip_stroke(accent))
         .corner_radius(5.0)
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(RichText::new(format!("{title}:")).small().weak());
                 ui.label(RichText::new(value).small().strong().color(accent));
             });
         });
-}
-
-fn apply_visual_theme(ctx: &egui::Context, dark: bool, scale_percent: u16) {
-    let mut visuals = if dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    if dark {
-        visuals.panel_fill = Color32::from_rgb(22, 25, 31);
-        visuals.window_fill = Color32::from_rgb(28, 32, 40);
-        visuals.extreme_bg_color = Color32::from_rgb(16, 18, 23);
-        visuals.selection.bg_fill = Color32::from_rgb(42, 108, 186);
-    }
-    ctx.set_visuals(visuals);
-    let factor = (scale_percent as f32 / 100.0).clamp(0.85, 2.0);
-    ctx.set_zoom_factor(factor);
 }

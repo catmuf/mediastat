@@ -11,6 +11,7 @@ use mediastat_core::{
     WINDIRSTAT_TREE_DEPTH_8,
 };
 
+use crate::theme::UiPalette;
 use crate::treemap::render_demo_treemap_preview;
 use crate::views::{show_native_window, NativeWindowConfig};
 
@@ -113,24 +114,37 @@ impl OptionsDialogState {
                     .frame(egui::Frame::NONE)
                     .show_separator_line(false)
                     .show_inside(ui, |ui| {
+                        let pal = UiPalette::of(ui);
                         ui.separator();
-                        ui.add_space(2.0);
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .button(
-                                    RichText::new(t("💾 Guardar configuración", "💾 Save settings"))
-                                        .strong()
-                                        .color(Color32::from_rgb(76, 210, 128)),
-                                )
-                                .clicked()
-                            {
-                                let _ = settings.save();
-                                res.saved = true;
-                                *close_now = true;
-                            }
-                            if ui.button(t("Cerrar", "Close")).clicked() {
-                                *close_now = true;
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(t("💾 Guardar configuración", "💾 Save settings"))
+                                                .strong()
+                                                .color(pal.primary_btn_text),
+                                        )
+                                        .fill(pal.primary_btn_fill)
+                                        .min_size(egui::vec2(175.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = settings.save();
+                                    res.saved = true;
+                                    *close_now = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(t("Cerrar", "Close"))
+                                            .min_size(egui::vec2(90.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    *close_now = true;
+                                }
+                            });
                         });
                     });
 
@@ -279,15 +293,15 @@ impl OptionsDialogState {
         ui.checkbox(
             &mut s.float_visualization,
             t(
-                "🗗 Desacoplar Visualización (Treemap / Sunburst / Flame Graph) en ventana libre",
-                "🗗 Detach Visualization (Treemap / Sunburst / Flame Graph) into a free window",
+                "↗ Desacoplar Visualización (Treemap / Sunburst / Flame Graph) en ventana libre",
+                "↗ Detach Visualization (Treemap / Sunburst / Flame Graph) into a free window",
             ),
         );
         ui.checkbox(
             &mut s.float_extensions_panel,
             t(
-                "🗗 Desacoplar Extensiones / Inspector en ventana libre",
-                "🗗 Detach Extensions / Inspector into a free window",
+                "↗ Desacoplar Extensiones / Inspector en ventana libre",
+                "↗ Detach Extensions / Inspector into a free window",
             ),
         );
 
@@ -400,16 +414,30 @@ impl OptionsDialogState {
             }
         });
 
-        ui.horizontal(|ui| {
-            ui.label(t(
-                "Máximo de resultados en Búsqueda Avanzada:",
-                "Max results in Advanced Search:",
-            ));
-            ui.add(
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut s.search_limit_results,
+                t(
+                    "Limitar resultados en Búsqueda Avanzada:",
+                    "Limit results in Advanced Search:",
+                ),
+            );
+            ui.add_enabled(
+                s.search_limit_results,
                 egui::DragValue::new(&mut s.search_max_results)
-                    .range(500..=200_000)
+                    .range(500..=5_000_000)
                     .speed(500),
             );
+            if !s.search_limit_results {
+                ui.label(
+                    egui::RichText::new(t(
+                        "(Sin límite — muestra todas las coincidencias)",
+                        "(Unlimited — shows all matches)",
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
         });
     }
 
@@ -530,9 +558,10 @@ impl OptionsDialogState {
             }));
         }
         if let Some(msg) = &self.filter_validation_msg {
+            let pal = UiPalette::of(ui);
             match msg {
-                Ok(ok) => ui.label(RichText::new(ok).color(Color32::from_rgb(76, 210, 128))),
-                Err(e) => ui.label(RichText::new(e).color(Color32::from_rgb(240, 80, 80))),
+                Ok(ok) => ui.label(RichText::new(ok).strong().color(pal.success)),
+                Err(e) => ui.label(RichText::new(e).strong().color(pal.danger)),
             };
         }
     }
@@ -669,125 +698,148 @@ impl OptionsDialogState {
         });
 
         ui.add_space(6.0);
-        ui.columns(2, |cols| {
-            let mut slider_changed = false;
-            cols[0].strong(t(
-                "Parámetros Cushion 3D (fórmula WinDirStat)",
-                "3D Cushion Parameters (WinDirStat formula)",
-            ));
-            slider_changed |= cols[0]
-                .add(egui::Slider::new(&mut tm.brightness, 0.10..=1.20).text(t("Brillo", "Brightness")))
-                .changed();
-            slider_changed |= cols[0]
-                .add(egui::Slider::new(&mut tm.saturation, 0.0..=1.0).text(t("Saturación", "Saturation")))
-                .changed();
-            slider_changed |= cols[0]
-                .add(egui::Slider::new(&mut tm.cushion_height, 0.0..=1.5).text(t("Altura Cushion", "Cushion Height")))
-                .changed();
-            slider_changed |= cols[0]
-                .add(egui::Slider::new(&mut tm.scale_factor, 0.0..=1.0).text(t("Factor escala", "Scale Factor")))
-                .changed();
-            slider_changed |= cols[0]
-                .add(egui::Slider::new(&mut tm.ambient_light, 0.0..=1.0).text(t("Luz ambiente", "Ambient Light")))
-                .changed();
-
-            cols[0].add_space(4.0);
-            let mut grid_or_opt = false;
-            grid_or_opt |= cols[0]
-                .checkbox(&mut tm.show_grid, t("Mostrar rejilla 1px (Grid)", "Show 1px Grid"))
-                .changed();
-            if tm.show_grid {
-                cols[0].horizontal(|ui| {
-                    let mut auto_grid = tm.grid_color.is_none();
-                    if ui.checkbox(&mut auto_grid, t("Rejilla Auto", "Auto Grid")).changed() {
-                        tm.grid_color = if auto_grid { None } else { Some([0, 0, 0]) };
-                        grid_or_opt = true;
-                    }
-                    if let Some(ref mut gcol) = tm.grid_color {
-                        ui.label(t("Color rejilla:", "Grid color:"));
-                        grid_or_opt |= ui.color_edit_button_srgb(gcol).changed();
-                    }
-                });
-            }
-            cols[0].horizontal(|ui| {
-                ui.label(t("Color resaltado selección:", "Selection highlight color:"));
-                grid_or_opt |= ui.color_edit_button_srgb(&mut tm.highlight_color).changed();
+        if ui.available_width() >= 700.0 {
+            ui.columns(2, |cols| {
+                self.show_treemap_sliders(&mut cols[0], tm, res);
+                self.show_treemap_preview(vp_ctx, &mut cols[1], tm, res);
             });
-            grid_or_opt |= cols[0]
-                .checkbox(
-                    &mut tm.show_extensions_overlay,
-                    t(
-                        "Etiquetas de nombre/extensión sobre bloques",
-                        "Show filename/extension labels on large tiles",
-                    ),
-                )
-                .changed();
-            grid_or_opt |= cols[0]
-                .checkbox(
-                    &mut tm.contrast_labels,
-                    t(
-                        "Contraste automático WCAG en etiquetas",
-                        "Automatic WCAG contrast on labels",
-                    ),
-                )
-                .changed();
-            cols[0].horizontal(|ui| {
-                grid_or_opt |= ui
-                    .checkbox(&mut tm.show_folder_frames, t("Marcos de carpeta", "Folder Frames"))
-                    .changed();
-                if tm.show_folder_frames {
-                    ui.label(t("Umbral:", "Threshold:"));
-                    grid_or_opt |= ui
-                        .add(
-                            egui::DragValue::new(&mut tm.folder_frames_draw_threshold)
-                                .range(2..=40)
-                                .suffix(" px"),
-                        )
-                        .changed();
+        } else {
+            self.show_treemap_sliders(ui, tm, res);
+            ui.add_space(8.0);
+            self.show_treemap_preview(vp_ctx, ui, tm, res);
+        }
+    }
+
+    fn show_treemap_sliders(
+        &mut self,
+        ui: &mut Ui,
+        tm: &mut mediastat_core::TreemapOptions,
+        res: &mut OptionsResult,
+    ) {
+        let mut slider_changed = false;
+        ui.strong(t(
+            "Parámetros Cushion 3D (fórmula WinDirStat)",
+            "3D Cushion Parameters (WinDirStat formula)",
+        ));
+        slider_changed |= ui
+            .add(egui::Slider::new(&mut tm.brightness, 0.10..=1.20).text(t("Brillo", "Brightness")))
+            .changed();
+        slider_changed |= ui
+            .add(egui::Slider::new(&mut tm.saturation, 0.0..=1.0).text(t("Saturación", "Saturation")))
+            .changed();
+        slider_changed |= ui
+            .add(egui::Slider::new(&mut tm.cushion_height, 0.0..=1.5).text(t("Altura Cushion", "Cushion Height")))
+            .changed();
+        slider_changed |= ui
+            .add(egui::Slider::new(&mut tm.scale_factor, 0.0..=1.0).text(t("Factor escala", "Scale Factor")))
+            .changed();
+        slider_changed |= ui
+            .add(egui::Slider::new(&mut tm.ambient_light, 0.0..=1.0).text(t("Luz ambiente", "Ambient Light")))
+            .changed();
+
+        ui.add_space(4.0);
+        let mut grid_or_opt = false;
+        grid_or_opt |= ui
+            .checkbox(&mut tm.show_grid, t("Mostrar rejilla 1px (Grid)", "Show 1px Grid"))
+            .changed();
+        if tm.show_grid {
+            ui.horizontal_wrapped(|ui| {
+                let mut auto_grid = tm.grid_color.is_none();
+                if ui.checkbox(&mut auto_grid, t("Rejilla Auto", "Auto Grid")).changed() {
+                    tm.grid_color = if auto_grid { None } else { Some([0, 0, 0]) };
+                    grid_or_opt = true;
+                }
+                if let Some(ref mut gcol) = tm.grid_color {
+                    ui.label(t("Color rejilla:", "Grid color:"));
+                    grid_or_opt |= ui.color_edit_button_srgb(gcol).changed();
                 }
             });
-
-            if slider_changed {
-                tm.preset = TreemapPreset::Custom;
-                res.treemap_changed = true;
-                self.demo_dirty = true;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("Color resaltado selección:", "Selection highlight color:"));
+            grid_or_opt |= ui.color_edit_button_srgb(&mut tm.highlight_color).changed();
+        });
+        grid_or_opt |= ui
+            .checkbox(
+                &mut tm.show_extensions_overlay,
+                t(
+                    "Etiquetas de nombre/extensión sobre bloques",
+                    "Show filename/extension labels on large tiles",
+                ),
+            )
+            .changed();
+        grid_or_opt |= ui
+            .checkbox(
+                &mut tm.contrast_labels,
+                t(
+                    "Contraste automático WCAG en etiquetas",
+                    "Automatic WCAG contrast on labels",
+                ),
+            )
+            .changed();
+        ui.horizontal_wrapped(|ui| {
+            grid_or_opt |= ui
+                .checkbox(&mut tm.show_folder_frames, t("Marcos de carpeta", "Folder Frames"))
+                .changed();
+            if tm.show_folder_frames {
+                ui.label(t("Umbral:", "Threshold:"));
+                grid_or_opt |= ui
+                    .add(
+                        egui::DragValue::new(&mut tm.folder_frames_draw_threshold)
+                            .range(2..=40)
+                            .suffix(" px"),
+                    )
+                    .changed();
             }
-            if grid_or_opt {
-                res.treemap_changed = true;
-                self.demo_dirty = true;
-            }
+        });
 
-            cols[1].horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.strong(t("Fuente de luz 2D (XYSlider)", "2D Light Source (XYSlider)"));
-                    if draw_xy_light_slider(ui, &mut tm.light_x, &mut tm.light_y) {
-                        tm.preset = TreemapPreset::Custom;
-                        res.treemap_changed = true;
-                        self.demo_dirty = true;
-                    }
-                    ui.label(
-                        RichText::new(format!("X: {:.2}  Y: {:.2}", tm.light_x, tm.light_y))
-                            .small()
-                            .monospace()
-                            .weak(),
+        if slider_changed {
+            tm.preset = TreemapPreset::Custom;
+            res.treemap_changed = true;
+            self.demo_dirty = true;
+        }
+        if grid_or_opt {
+            res.treemap_changed = true;
+            self.demo_dirty = true;
+        }
+    }
+
+    fn show_treemap_preview(
+        &mut self,
+        vp_ctx: &egui::Context,
+        ui: &mut Ui,
+        tm: &mut mediastat_core::TreemapOptions,
+        res: &mut OptionsResult,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                ui.strong(t("Fuente de luz 2D (XYSlider)", "2D Light Source (XYSlider)"));
+                if draw_xy_light_slider(ui, &mut tm.light_x, &mut tm.light_y) {
+                    tm.preset = TreemapPreset::Custom;
+                    res.treemap_changed = true;
+                    self.demo_dirty = true;
+                }
+                ui.label(
+                    RichText::new(format!("X: {:.2}  Y: {:.2}", tm.light_x, tm.light_y))
+                        .small()
+                        .monospace()
+                        .weak(),
+                );
+            });
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.strong(t("Vista previa Cushion en vivo", "Live Cushion Preview"));
+                if self.demo_dirty || self.demo_texture.is_none() {
+                    self.demo_texture = Some(render_demo_treemap_preview(vp_ctx, tm, 210, 125));
+                    self.demo_dirty = false;
+                }
+                if let Some(tex) = &self.demo_texture {
+                    ui.add(
+                        egui::Image::from_texture(tex)
+                            .fit_to_exact_size(egui::vec2(210.0, 125.0))
+                            .corner_radius(4.0),
                     );
-                });
-                ui.add_space(10.0);
-                ui.vertical(|ui| {
-                    ui.strong(t("Vista previa Cushion en vivo", "Live Cushion Preview"));
-                    if self.demo_dirty || self.demo_texture.is_none() {
-                        self.demo_texture =
-                            Some(render_demo_treemap_preview(vp_ctx, tm, 210, 125));
-                        self.demo_dirty = false;
-                    }
-                    if let Some(tex) = &self.demo_texture {
-                        ui.add(
-                            egui::Image::from_texture(tex)
-                                .fit_to_exact_size(egui::vec2(210.0, 125.0))
-                                .corner_radius(4.0),
-                        );
-                    }
-                });
+                }
             });
         });
     }
@@ -860,7 +912,7 @@ impl OptionsDialogState {
         });
         ui.horizontal(|ui| {
             ui.label(t("Título:", "Title:"));
-            ui.add(egui::TextEdit::singleline(&mut act.title).desired_width(380.0));
+            ui.add(egui::TextEdit::singleline(&mut act.title).desired_width(f32::INFINITY));
         });
         ui.label(t("Línea de comandos:", "Command line:"));
         ui.add(egui::TextEdit::singleline(&mut act.command_line).desired_width(f32::INFINITY));
@@ -873,7 +925,7 @@ impl OptionsDialogState {
                 ("\"%d\"", t("%d Carpeta", "%d Folder")),
                 ("%e", "%e Ext"),
             ] {
-                if ui.small_button(desc).clicked() {
+                if ui.button(desc).clicked() {
                     if !act.command_line.is_empty() && !act.command_line.ends_with(' ') {
                         act.command_line.push(' ');
                     }
@@ -887,7 +939,7 @@ impl OptionsDialogState {
             ui.checkbox(&mut act.ask_confirmation, t("Pedir confirmación", "Ask confirmation"));
             ui.checkbox(&mut act.run_minimized, t("Ocultar ventana consola", "Hide console window"));
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(t("Tras ejecutar:", "After running:"));
             for pol in [
                 CleanupRefreshPolicy::None,
@@ -902,6 +954,7 @@ impl OptionsDialogState {
 
 /// Interactive 2D XYSlider matching upstream WinDirStat `Controls/XYSlider.cpp` (`-4.0..=4.0`).
 fn draw_xy_light_slider(ui: &mut Ui, lx: &mut f32, ly: &mut f32) -> bool {
+    let pal = UiPalette::of(ui);
     let size = egui::vec2(120.0, 120.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let mut changed = false;
@@ -918,16 +971,23 @@ fn draw_xy_light_slider(ui: &mut Ui, lx: &mut f32, ly: &mut f32) -> bool {
     }
 
     let painter = ui.painter();
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(24, 28, 36));
+    painter.rect_filled(rect, 4.0, pal.card_bg);
     painter.rect_stroke(
         rect,
         4.0,
-        Stroke::new(1.0_f32, Color32::from_gray(85)),
+        Stroke::new(1.0_f32, pal.card_border),
         egui::StrokeKind::Inside,
     );
 
     let c = rect.center();
-    let axis = Stroke::new(1.0_f32, Color32::from_gray(55));
+    let axis = Stroke::new(
+        1.0_f32,
+        if pal.dark {
+            Color32::from_gray(64)
+        } else {
+            Color32::from_gray(196)
+        },
+    );
     painter.line_segment(
         [Pos2::new(rect.min.x + 4.0, c.y), Pos2::new(rect.max.x - 4.0, c.y)],
         axis,
@@ -941,11 +1001,26 @@ fn draw_xy_light_slider(ui: &mut Ui, lx: &mut f32, ly: &mut f32) -> bool {
     let py = rect.min.y + ((*ly + 4.0) / 8.0).clamp(0.0, 1.0) * rect.height();
     let handle = Pos2::new(px, py);
 
-    painter.circle_filled(handle, 14.0, Color32::from_rgba_unmultiplied(255, 235, 130, 35));
-    painter.circle_filled(handle, 6.0, Color32::from_rgb(255, 224, 92));
-    painter.circle_stroke(handle, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
+    let (glow, core, rim, guide_col) = if pal.dark {
+        (
+            Color32::from_rgba_unmultiplied(255, 235, 130, 38),
+            Color32::from_rgb(255, 224, 92),
+            Color32::WHITE,
+            Color32::from_rgba_unmultiplied(255, 224, 92, 95),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(217, 119, 6, 38),
+            Color32::from_rgb(217, 119, 6),
+            Color32::from_rgb(30, 41, 59),
+            Color32::from_rgba_unmultiplied(180, 83, 9, 110),
+        )
+    };
+    painter.circle_filled(handle, 14.0, glow);
+    painter.circle_filled(handle, 6.0, core);
+    painter.circle_stroke(handle, 6.0, Stroke::new(1.5_f32, rim));
 
-    let guide = Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 224, 92, 90));
+    let guide = Stroke::new(0.9_f32, guide_col);
     painter.line_segment([Pos2::new(rect.min.x, py), Pos2::new(rect.max.x, py)], guide);
     painter.line_segment([Pos2::new(px, rect.min.y), Pos2::new(px, rect.max.y)], guide);
 

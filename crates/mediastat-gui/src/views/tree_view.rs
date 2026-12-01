@@ -7,6 +7,7 @@ use mediastat_core::{
 };
 
 use crate::selection::{show_node_actions_menu, MenuScope, NodeAction, SelectionState};
+use crate::theme::UiPalette;
 use crate::treemap::extension_display_color;
 use crate::views::sort_header_button;
 
@@ -418,34 +419,41 @@ impl TreeViewState {
             .size_for_metric(NodeId::ROOT, settings.size_metric)
             .max(1);
         let cols = settings.tree_columns_visible;
+        let pal = UiPalette::of(ui);
 
+        egui::ScrollArea::horizontal()
+            .id_salt("tree_table_hscroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         let mut builder = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(24.0)) // Select checkbox
+            .column(Column::exact(26.0)) // Select checkbox
             .column(Column::initial(265.0).at_least(140.0).clip(true)); // Col 0: Name (always visible)
 
         if cols[1] {
-            builder = builder.column(Column::initial(110.0).at_least(70.0)); // Subtree bar
+            builder = builder.column(Column::initial(110.0).at_least(72.0)); // Subtree bar
         }
         if cols[2] {
-            builder = builder.column(Column::initial(84.0).at_least(64.0)); // Logical
+            builder = builder.column(Column::initial(88.0).at_least(66.0)); // Logical
         }
         if cols[3] {
-            builder = builder.column(Column::initial(84.0).at_least(64.0)); // Allocated on disk
+            builder = builder.column(Column::initial(88.0).at_least(66.0)); // Allocated on disk
         }
         if cols[4] {
-            builder = builder.column(Column::initial(74.0).at_least(54.0)); // Files / Type
+            builder = builder.column(Column::initial(76.0).at_least(56.0)); // Files / Type
         }
         if cols[5] {
-            builder = builder.column(Column::initial(60.0).at_least(44.0)); // Attributes
+            builder = builder.column(Column::initial(62.0).at_least(44.0)); // Attributes
         }
         if cols[6] {
-            builder = builder.column(Column::initial(115.0).at_least(65.0).clip(true)); // Owner
+            builder = builder.column(Column::initial(118.0).at_least(65.0).clip(true)); // Owner
         }
         if cols[7] {
-            builder = builder.column(Column::remainder().at_least(100.0)); // Modified
+            builder = builder.column(Column::remainder().at_least(110.0)); // Modified
         }
 
         let extra_empty_cols_after_alloc: usize =
@@ -456,7 +464,7 @@ impl TreeViewState {
         }
 
         builder
-            .header(22.0, |mut header| {
+            .header(26.0, |mut header| {
                 header.col(|ui| {
                     let mut all_chk = all_visible_selected;
                     if ui
@@ -514,7 +522,7 @@ impl TreeViewState {
                 }
             })
             .body(|body| {
-                body.rows(22.0, total_rows, |mut row| {
+                body.rows(24.0, total_rows, |mut row| {
                     let item = self.rows[row.index()];
                     match item.kind {
                         TreeRowKind::Normal(nid) => {
@@ -562,12 +570,11 @@ impl TreeViewState {
                                 let is_denied = flags.contains(NodeFlags::ACCESS_DENIED);
                                 let is_hl_dup = flags.contains(NodeFlags::IS_HARDLINK_DUP);
                                 let badge_col = if is_denied {
-                                    Color32::from_rgb(235, 75, 75)
+                                    pal.danger
                                 } else if is_hl_dup {
-                                    let [r, g, b] = hardlinks_color();
-                                    Color32::from_rgb(r, g, b)
+                                    pal.adapt_rgb(hardlinks_color())
                                 } else if item.is_dir {
-                                    Color32::from_rgb(236, 193, 86)
+                                    pal.folder
                                 } else {
                                     let rgb = extension_display_color(
                                         tree,
@@ -636,7 +643,7 @@ impl TreeViewState {
                                         egui::Sense::hover(),
                                     );
                                     let painter = ui.painter();
-                                    painter.rect_filled(rect, 3.0, Color32::from_gray(42));
+                                    painter.rect_filled(rect, 3.0, pal.bar_track);
                                     let fill_w = rect.width() * bar_pct;
                                     let fill_rgb = if settings.tree_bar_classic_depth_colors {
                                         settings.tree_depth_colors[(item.depth as usize) % 8]
@@ -651,16 +658,22 @@ impl TreeViewState {
                                         3.0,
                                         Color32::from_rgb(fill_rgb[0], fill_rgb[1], fill_rgb[2]),
                                     );
-                                    let txt_col = if bar_pct > 0.45 && is_light_rgb(fill_rgb) {
-                                        Color32::from_rgb(16, 20, 28)
+                                    let txt_col = if bar_pct > 0.45 {
+                                        if is_light_rgb(fill_rgb) {
+                                            Color32::from_rgb(16, 20, 28)
+                                        } else {
+                                            Color32::WHITE
+                                        }
+                                    } else if pal.dark {
+                                        Color32::from_rgb(235, 240, 248)
                                     } else {
-                                        Color32::WHITE
+                                        Color32::from_rgb(20, 26, 36)
                                     };
                                     painter.text(
                                         rect.center(),
                                         egui::Align2::CENTER_CENTER,
                                         format!("{:.1}%", bar_pct * 100.0),
-                                        egui::FontId::proportional(10.5),
+                                        egui::FontId::proportional(11.0),
                                         txt_col,
                                     );
                                     resp.on_hover_text(format!(
@@ -687,7 +700,7 @@ impl TreeViewState {
                                         ui.label(
                                             RichText::new("0 B (hl)")
                                                 .small()
-                                                .color(Color32::from_rgb(200, 160, 110)),
+                                                .color(pal.hardlink),
                                         )
                                         .on_hover_text(t(
                                             "Enlace físico (Hardlink NTFS) ya contabilizado en el enlace primario",
@@ -711,11 +724,10 @@ impl TreeViewState {
                                         ui.label(format_count(fcnt));
                                     } else {
                                         let cat = FileCategory::from_extension(tree.ext(nid));
-                                        let [r, g, b] = cat.accent_rgb();
                                         ui.label(
                                             RichText::new(cat.short_label())
                                                 .small()
-                                                .color(Color32::from_rgb(r, g, b)),
+                                                .color(pal.adapt_rgb(cat.accent_rgb())),
                                         );
                                     }
                                 });
@@ -784,7 +796,7 @@ impl TreeViewState {
                                         format_count(count)
                                     ))
                                     .italics()
-                                    .color(Color32::from_rgb(175, 200, 235)),
+                                    .color(pal.info),
                                 );
                             });
                             if cols[1] {
@@ -828,8 +840,7 @@ impl TreeViewState {
                             link_count,
                             physical_bytes,
                         } => {
-                            let [hr, hg, hb] = hardlinks_color();
-                            let hcol = Color32::from_rgb(hr, hg, hb);
+                            let hcol = pal.adapt_rgb(hardlinks_color());
                             row.col(|_| {});
                             row.col(|ui| {
                                 ui.add_space((item.depth as f32) * 13.0);
@@ -883,8 +894,7 @@ impl TreeViewState {
                             link_count,
                             physical_bytes,
                         } => {
-                            let [hr, hg, hb] = hardlinks_color();
-                            let hcol = Color32::from_rgb(hr, hg, hb);
+                            let hcol = pal.adapt_rgb(hardlinks_color());
                             row.col(|_| {});
                             row.col(|ui| {
                                 ui.add_space((item.depth as f32) * 13.0);
@@ -932,7 +942,7 @@ impl TreeViewState {
                                 ui.label(
                                     RichText::new(t("🟢 <Espacio Libre>", "🟢 <Free Space>"))
                                         .strong()
-                                        .color(Color32::from_rgb(76, 210, 128)),
+                                        .color(pal.success),
                                 );
                             });
                             if cols[1] {
@@ -972,7 +982,7 @@ impl TreeViewState {
                                         "🟡 <Unknown Space>",
                                     ))
                                     .strong()
-                                    .color(Color32::from_rgb(235, 196, 75)),
+                                    .color(pal.warning),
                                 )
                                 .on_hover_text(t(
                                     "Espacio ocupado en el volumen no visible en el escaneo: Shadow Copies (VSS), $MFT, USN Journal, System Volume Information o carpetas sin permisos.",
@@ -1000,6 +1010,7 @@ impl TreeViewState {
                         }
                     }
                 });
+            });
             });
 
         if let Some(chk_all) = master_toggle {
