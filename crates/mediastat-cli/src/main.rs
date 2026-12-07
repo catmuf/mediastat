@@ -395,7 +395,7 @@ fn print_summary(tree: &mediastat_core::ScanTree) {
     let s = tree.summary();
     println!("============================================================");
     println!(
-        "  MediaStat v0.3 — {} ({})",
+        concat!("  MediaStat v", env!("CARGO_PKG_VERSION"), " — {} ({})"),
         t("Resumen del Análisis", "Scan Summary"),
         s.engine_used
     );

@@ -1,4 +1,4 @@
-# MediaStat v0.3
+# MediaStat v0.3.1
 
 High-speed disk space analyzer inspired by **WinDirStat (`master` / 2.10)** with **Advanced Search** and **SysAdmin tools**, written **100% in Rust** (native performance, memory-safe, GPU-accelerated with `egui`/`eframe` + `wgpu` Vulkan/DX12).
 
