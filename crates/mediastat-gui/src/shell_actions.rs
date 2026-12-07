@@ -1,16 +1,19 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use ahash::AHashSet;
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use mediastat_core::{
-    media_kind_for_extension, t, MediaMeta, NodeId, ScanTree, UserCleanupAction, WinAttrs,
+    media_kind_for_extension, t, MediaKind, MediaMeta, NodeId, ScanTree, UserCleanupAction,
+    WinAttrs,
 };
-use mediastat_scanner::{compute_file_hashes, probe_media_file, FileHashes};
-use rayon::prelude::*;
+use mediastat_scanner::{
+    compute_file_hashes, detect_path_media_type, probe_media_file, DriveMediaType, FileHashes,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NtfsCompressionAlg {
@@ -789,16 +792,49 @@ struct LazyProbeJob {
     is_cloud_offline: bool,
 }
 
-/// On-demand asynchronous media metadata probe manager (viewport lazy queue + parallel batch lane).
+struct BatchProbeJob {
+    nid: NodeId,
+    path: PathBuf,
+    ext: String,
+    file_size: u64,
+    is_video: bool,
+}
+
+/// Live progress snapshot for an active media metadata batch probe.
+#[derive(Debug, Clone, Copy)]
+pub struct MediaBatchStats {
+    pub done: usize,
+    pub total: usize,
+    pub rate_per_sec: f64,
+    pub eta_secs: Option<u64>,
+    pub threads: usize,
+    pub media_type: DriveMediaType,
+}
+
+/// Choose optimal I/O concurrency for header-only media probing based on storage medium.
+fn optimal_probe_threads(media_type: DriveMediaType) -> usize {
+    match media_type {
+        DriveMediaType::SsdOrNvme => 24,
+        DriveMediaType::NetworkShare => 16,
+        DriveMediaType::HddRotational => 4,
+        DriveMediaType::Removable => 6,
+        DriveMediaType::Unknown => 12,
+    }
+}
+
+/// On-demand asynchronous media metadata probe manager (viewport lazy queue + adaptive parallel batch lane).
 pub struct MediaProbeManager {
     lazy_tx: Sender<LazyProbeJob>,
-    res_tx: Sender<(u64, NodeId, Option<MediaMeta>)>,
-    res_rx: Receiver<(u64, NodeId, Option<MediaMeta>)>,
+    res_tx: Sender<(u64, Vec<(NodeId, MediaMeta)>)>,
+    res_rx: Receiver<(u64, Vec<(NodeId, MediaMeta)>)>,
     attempted: AHashSet<NodeId>,
     generation: u64,
     batch_active: bool,
     batch_done: Arc<AtomicUsize>,
     batch_total: usize,
+    batch_started: Option<Instant>,
+    batch_threads: usize,
+    batch_media_type: DriveMediaType,
     batch_cancel: Arc<AtomicBool>,
     batch_finished_flag: Arc<AtomicBool>,
 }
@@ -806,7 +842,7 @@ pub struct MediaProbeManager {
 impl MediaProbeManager {
     pub fn new(ctx: Context) -> Self {
         let (lazy_tx, lazy_rx) = bounded::<LazyProbeJob>(256);
-        let (res_tx, res_rx) = unbounded::<(u64, NodeId, Option<MediaMeta>)>();
+        let (res_tx, res_rx) = unbounded::<(u64, Vec<(NodeId, MediaMeta)>)>();
 
         // 2 lightweight background workers for instant viewport auto-probing
         for _ in 0..2 {
@@ -815,14 +851,15 @@ impl MediaProbeManager {
             let c = ctx.clone();
             std::thread::spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let meta = probe_media_file(
+                    if let Some(meta) = probe_media_file(
                         &job.path,
                         &job.ext,
                         job.file_size,
                         job.is_cloud_offline,
-                    );
-                    let _ = tx.send((job.gen, job.nid, meta));
-                    c.request_repaint();
+                    ) {
+                        let _ = tx.send((job.gen, vec![(job.nid, meta)]));
+                        c.request_repaint();
+                    }
                 }
             });
         }
@@ -836,6 +873,9 @@ impl MediaProbeManager {
             batch_active: false,
             batch_done: Arc::new(AtomicUsize::new(0)),
             batch_total: 0,
+            batch_started: None,
+            batch_threads: 0,
+            batch_media_type: DriveMediaType::Unknown,
             batch_cancel: Arc::new(AtomicBool::new(false)),
             batch_finished_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -851,17 +891,41 @@ impl MediaProbeManager {
         self.batch_cancel.store(true, Ordering::Relaxed);
         self.batch_active = false;
         self.batch_total = 0;
+        self.batch_started = None;
     }
 
-    pub fn batch_progress(&self) -> Option<(usize, usize)> {
-        if self.batch_active && self.batch_total > 0 {
-            Some((
-                self.batch_done.load(Ordering::Relaxed).min(self.batch_total),
-                self.batch_total,
-            ))
+    pub fn is_batch_active(&self) -> bool {
+        self.batch_active
+    }
+
+    pub fn batch_stats(&self) -> Option<MediaBatchStats> {
+        if !self.batch_active || self.batch_total == 0 {
+            return None;
+        }
+        let done = self.batch_done.load(Ordering::Relaxed).min(self.batch_total);
+        let elapsed = self
+            .batch_started
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        let rate_per_sec = if elapsed >= 0.25 && done > 0 {
+            done as f64 / elapsed
+        } else {
+            0.0
+        };
+        let remaining = self.batch_total.saturating_sub(done);
+        let eta_secs = if rate_per_sec >= 1.0 && remaining > 0 {
+            Some((remaining as f64 / rate_per_sec).ceil() as u64)
         } else {
             None
-        }
+        };
+        Some(MediaBatchStats {
+            done,
+            total: self.batch_total,
+            rate_per_sec,
+            eta_secs,
+            threads: self.batch_threads,
+            media_type: self.batch_media_type,
+        })
     }
 
     /// Queue a single visible or inspected media file for background header probing (deduplicated).
@@ -914,10 +978,10 @@ impl MediaProbeManager {
             .count()
     }
 
-    /// Launch a parallel background batch probe over all unprobed media files in `nodes`.
+    /// Launch an adaptive parallel background batch probe over all unprobed media files in `nodes`.
     pub fn start_batch(&mut self, tree: &ScanTree, nodes: &[NodeId], ctx: Context) {
         self.cancel_batch();
-        let jobs: Vec<(NodeId, PathBuf, String, u64)> = nodes
+        let mut jobs: Vec<BatchProbeJob> = nodes
             .iter()
             .filter_map(|&nid| {
                 let idx = nid.index();
@@ -930,14 +994,15 @@ impl MediaProbeManager {
                     return None;
                 }
                 let ext = tree.ext(nid);
-                media_kind_for_extension(ext)?;
+                let kind = media_kind_for_extension(ext)?;
                 self.attempted.insert(nid);
-                Some((
+                Some(BatchProbeJob {
                     nid,
-                    tree.resolve_path(nid),
-                    ext.to_string(),
-                    tree.logical_sizes[idx],
-                ))
+                    path: tree.resolve_path(nid),
+                    ext: ext.to_string(),
+                    file_size: tree.logical_sizes[idx],
+                    is_video: kind == MediaKind::Video,
+                })
             })
             .collect();
 
@@ -945,56 +1010,120 @@ impl MediaProbeManager {
             return;
         }
 
+        // Prioritize videos and largest files first so heavy media populate immediately,
+        // while still probing every single matched video and image without caps.
+        jobs.sort_unstable_by(|a, b| {
+            b.is_video
+                .cmp(&a.is_video)
+                .then_with(|| b.file_size.cmp(&a.file_size))
+        });
+
+        let media_type = detect_path_media_type(&jobs[0].path);
         let total = jobs.len();
+        let threads = optimal_probe_threads(media_type).min(total).max(1);
         let gen = self.generation;
         let done = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
 
         self.batch_active = true;
         self.batch_done = Arc::clone(&done);
         self.batch_total = total;
+        self.batch_started = Some(started);
+        self.batch_threads = threads;
+        self.batch_media_type = media_type;
         self.batch_cancel = Arc::clone(&cancel);
         self.batch_finished_flag = Arc::clone(&finished);
 
         let tx = self.res_tx.clone();
         std::thread::spawn(move || {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(4)
-                .build()
-                .ok();
-            let run = || {
-                jobs.into_par_iter().for_each(|(nid, path, ext, sz)| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let meta = probe_media_file(&path, &ext, sz, false);
-                    let _ = tx.send((gen, nid, meta));
-                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if d.is_multiple_of(8) || d == total {
-                        ctx.request_repaint();
-                    }
-                });
-            };
-            if let Some(p) = pool {
-                p.install(run);
-            } else {
-                run();
-            }
+            let jobs = Arc::new(jobs);
+            let cursor = Arc::new(AtomicUsize::new(0));
+            let last_repaint_ms = Arc::new(AtomicU64::new(0));
+            const CHUNK_SIZE: usize = 16;
+            const FLUSH_THRESHOLD: usize = 64;
+            const REPAINT_INTERVAL_MS: u64 = 250;
+
+            std::thread::scope(|s| {
+                for _ in 0..threads {
+                    let jobs = Arc::clone(&jobs);
+                    let cursor = Arc::clone(&cursor);
+                    let done = Arc::clone(&done);
+                    let cancel = Arc::clone(&cancel);
+                    let last_repaint_ms = Arc::clone(&last_repaint_ms);
+                    let tx = tx.clone();
+                    let ctx = ctx.clone();
+
+                    s.spawn(move || {
+                        let mut local_batch: Vec<(NodeId, MediaMeta)> =
+                            Vec::with_capacity(FLUSH_THRESHOLD);
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let start = cursor.fetch_add(CHUNK_SIZE, Ordering::Relaxed);
+                            if start >= total {
+                                break;
+                            }
+                            let end = (start + CHUNK_SIZE).min(total);
+                            let mut processed = 0usize;
+                            for job in &jobs[start..end] {
+                                if cancel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if let Some(meta) =
+                                    probe_media_file(&job.path, &job.ext, job.file_size, false)
+                                {
+                                    local_batch.push((job.nid, meta));
+                                }
+                                processed += 1;
+                            }
+                            if processed > 0 {
+                                done.fetch_add(processed, Ordering::Relaxed);
+                            }
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let prev_ms = last_repaint_ms.load(Ordering::Relaxed);
+                            let should_repaint = elapsed_ms.saturating_sub(prev_ms)
+                                >= REPAINT_INTERVAL_MS
+                                && last_repaint_ms
+                                    .compare_exchange(
+                                        prev_ms,
+                                        elapsed_ms,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok();
+                            if local_batch.len() >= FLUSH_THRESHOLD
+                                || (should_repaint && !local_batch.is_empty())
+                            {
+                                let _ = tx.send((gen, std::mem::take(&mut local_batch)));
+                            }
+                            if should_repaint {
+                                ctx.request_repaint();
+                            }
+                        }
+                        if !local_batch.is_empty() {
+                            let _ = tx.send((gen, local_batch));
+                        }
+                    });
+                }
+            });
+
             finished.store(true, Ordering::Release);
             ctx.request_repaint();
         });
     }
 
-    /// Drain ready probe results into `tree.media_meta`.
+    /// Drain ready probe result batches into `tree.media_meta`.
     /// Returns `(new_entries_inserted, batch_just_finished)`.
     pub fn poll_into(&mut self, tree: &mut ScanTree) -> (usize, bool) {
         let mut inserted = 0usize;
-        while let Ok((gen, nid, meta_opt)) = self.res_rx.try_recv() {
+        while let Ok((gen, batch)) = self.res_rx.try_recv() {
             if gen != self.generation {
                 continue;
             }
-            if let Some(meta) = meta_opt {
+            for (nid, meta) in batch {
                 if nid.index() < tree.len() && !tree.is_deleted(nid) {
                     tree.media_meta.insert(nid, meta);
                     inserted += 1;
@@ -1005,6 +1134,7 @@ impl MediaProbeManager {
         if self.batch_active && self.batch_finished_flag.load(Ordering::Acquire) {
             self.batch_active = false;
             self.batch_total = 0;
+            self.batch_started = None;
             batch_done_now = true;
         }
         (inserted, batch_done_now)

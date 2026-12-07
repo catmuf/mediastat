@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver};
 use egui::{Color32, Pos2, RichText, Stroke, Ui};
@@ -118,6 +118,8 @@ pub struct MediaStatApp {
     layout_popup: LayoutPopupState,
     thumb_loader: ThumbnailLoader,
     media_probe: MediaProbeManager,
+    media_ui_dirty: bool,
+    last_media_ui_refresh: Instant,
     shortcuts_open: bool,
     about_open: bool,
 
@@ -190,6 +192,8 @@ impl MediaStatApp {
             layout_popup: LayoutPopupState::default(),
             thumb_loader: ThumbnailLoader::new(cc.egui_ctx.clone()),
             media_probe: MediaProbeManager::new(cc.egui_ctx.clone()),
+            media_ui_dirty: false,
+            last_media_ui_refresh: Instant::now(),
             shortcuts_open: false,
             about_open: false,
             export_open: false,
@@ -4811,24 +4815,34 @@ impl eframe::App for MediaStatApp {
         self.hover_status_text.clear();
         self.poll_background();
         let (probed_n, batch_done) = self.media_probe.poll_into(&mut self.tree);
-        if batch_done || (probed_n > 0 && self.search_view.has_active_media_filters()) {
-            self.search_view
-                .refresh_search(&self.tree, &mut self.settings);
-        } else if probed_n > 0 {
-            self.search_view
-                .rebuild_media_facets(&self.tree, &self.settings);
-            if matches!(
-                self.search_view.sort_col,
-                SearchSortColumn::Resolution
-                    | SearchSortColumn::Duration
-                    | SearchSortColumn::Fps
-                    | SearchSortColumn::Bitrate
-                    | SearchSortColumn::Megapixels
-                    | SearchSortColumn::Aspect
-                    | SearchSortColumn::CameraExif
-                    | SearchSortColumn::CodecColor
-            ) {
-                self.search_view.resort_results(&self.tree);
+        if probed_n > 0 {
+            self.media_ui_dirty = true;
+        }
+        let batch_running = self.media_probe.is_batch_active();
+        let throttle_elapsed =
+            self.last_media_ui_refresh.elapsed() >= Duration::from_millis(350);
+        if batch_done || (self.media_ui_dirty && (!batch_running || throttle_elapsed)) {
+            self.media_ui_dirty = false;
+            self.last_media_ui_refresh = Instant::now();
+            if batch_done || self.search_view.has_active_media_filters() {
+                self.search_view
+                    .refresh_search(&self.tree, &mut self.settings);
+            } else {
+                self.search_view
+                    .rebuild_media_facets(&self.tree, &self.settings);
+                if matches!(
+                    self.search_view.sort_col,
+                    SearchSortColumn::Resolution
+                        | SearchSortColumn::Duration
+                        | SearchSortColumn::Fps
+                        | SearchSortColumn::Bitrate
+                        | SearchSortColumn::Megapixels
+                        | SearchSortColumn::Aspect
+                        | SearchSortColumn::CameraExif
+                        | SearchSortColumn::CodecColor
+                ) {
+                    self.search_view.resort_results(&self.tree);
+                }
             }
         }
         self.handle_shortcuts(ctx);
