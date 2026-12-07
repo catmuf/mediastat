@@ -20,6 +20,7 @@ pub enum TreeSortColumn {
     Files,
     Attributes,
     Owner,
+    Created,
     Modified,
 }
 
@@ -364,7 +365,12 @@ impl TreeViewState {
                     .owner(a)
                     .to_ascii_lowercase()
                     .cmp(&tree.owner(b).to_ascii_lowercase()),
-                TreeSortColumn::Modified => tree.mtimes[a.index()].cmp(&tree.mtimes[b.index()]),
+                TreeSortColumn::Created => {
+                    tree.effective_ctime(a).cmp(&tree.effective_ctime(b))
+                }
+                TreeSortColumn::Modified => {
+                    tree.effective_mtime(a).cmp(&tree.effective_mtime(b))
+                }
             };
             if desc {
                 ord.reverse()
@@ -452,12 +458,18 @@ impl TreeViewState {
         if cols[6] {
             builder = builder.column(Column::initial(118.0).at_least(65.0).clip(true)); // Owner
         }
+        if cols[8] {
+            builder = builder.column(Column::initial(114.0).at_least(90.0)); // Created
+        }
         if cols[7] {
             builder = builder.column(Column::remainder().at_least(110.0)); // Modified
         }
 
-        let extra_empty_cols_after_alloc: usize =
-            usize::from(cols[4]) + usize::from(cols[5]) + usize::from(cols[6]) + usize::from(cols[7]);
+        let extra_empty_cols_after_alloc: usize = usize::from(cols[4])
+            + usize::from(cols[5])
+            + usize::from(cols[6])
+            + usize::from(cols[8])
+            + usize::from(cols[7]);
 
         if let Some(row_idx) = scroll_row_idx {
             builder = builder.scroll_to_row(row_idx, Some(egui::Align::Center));
@@ -516,6 +528,9 @@ impl TreeViewState {
                 }
                 if cols[6] {
                     hdr_btn(&mut header, t("Propietario", "Owner"), TreeSortColumn::Owner);
+                }
+                if cols[8] {
+                    hdr_btn(&mut header, t("Creado", "Created"), TreeSortColumn::Created);
                 }
                 if cols[7] {
                     hdr_btn(&mut header, t("Modificado", "Modified"), TreeSortColumn::Modified);
@@ -757,17 +772,21 @@ impl TreeViewState {
                                 });
                             }
 
+                            // Col 8: Created
+                            if cols[8] {
+                                row.col(|ui| {
+                                    let ts = tree.effective_ctime(nid);
+                                    ui.label(format_timestamp_opts(
+                                        ts,
+                                        settings.show_timestamp_seconds,
+                                    ));
+                                });
+                            }
+
                             // Col 7: Modified
                             if cols[7] {
                                 row.col(|ui| {
-                                    let ts = if item.is_dir {
-                                        tree.dir_stats
-                                            .get(&nid)
-                                            .map(|d| d.max_mtime)
-                                            .unwrap_or(tree.mtimes[idx])
-                                    } else {
-                                        tree.mtimes[idx]
-                                    };
+                                    let ts = tree.effective_mtime(nid);
                                     ui.label(format_timestamp_opts(
                                         ts,
                                         settings.show_timestamp_seconds,
@@ -827,6 +846,9 @@ impl TreeViewState {
                                 row.col(|_| {});
                             }
                             if cols[6] {
+                                row.col(|_| {});
+                            }
+                            if cols[8] {
                                 row.col(|_| {});
                             }
                             if cols[7] {

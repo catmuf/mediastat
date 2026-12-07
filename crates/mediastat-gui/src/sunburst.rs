@@ -3,6 +3,7 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use ahash::AHashSet;
 use egui::epaint::{Mesh, Vertex};
 use egui::{Color32, Pos2, Rect, RichText, Shape, Stroke, Ui};
 use mediastat_core::{
@@ -138,7 +139,7 @@ pub fn show_sunburst(
     tree: &ScanTree,
     root_node: NodeId,
     selection: &mut SelectionState,
-    highlighted_ext_id: Option<u16>,
+    highlighted_ext_ids: Option<&AHashSet<u16>>,
     settings: &AppSettings,
     read_only_locked: bool,
 ) -> Option<VizAction> {
@@ -220,7 +221,7 @@ pub fn show_sunburst(
                         can_zoom_out,
                         &arcs,
                         selection,
-                        highlighted_ext_id,
+                        highlighted_ext_ids,
                         prev_list_hovered,
                         settings,
                         read_only_locked,
@@ -273,7 +274,7 @@ pub fn show_sunburst(
             can_zoom_out,
             &arcs,
             selection,
-            highlighted_ext_id,
+            highlighted_ext_ids,
             None,
             settings,
             read_only_locked,
@@ -294,7 +295,7 @@ fn draw_sunburst_canvas(
     can_zoom_out: bool,
     arcs: &[SunburstArc],
     selection: &mut SelectionState,
-    highlighted_ext_id: Option<u16>,
+    highlighted_ext_ids: Option<&AHashSet<u16>>,
     external_hover_node: Option<NodeId>,
     settings: &AppSettings,
     read_only_locked: bool,
@@ -377,11 +378,11 @@ fn draw_sunburst_canvas(
             arc.item,
             SunburstItem::Tile(SpecialTile::Normal(id)) if ancestor_chain.contains(&id)
         );
-        let is_ext_hl = highlighted_ext_id.is_some_and(|hl_id| {
+        let is_ext_hl = highlighted_ext_ids.is_some_and(|hl_ids| {
             matches!(
                 arc.item,
                 SunburstItem::Tile(SpecialTile::Normal(id))
-                    if !tree.is_dir(id) && tree.ext_ids[id.index()] == hl_id
+                    if !tree.is_dir(id) && hl_ids.contains(&tree.ext_ids[id.index()])
             )
         });
 

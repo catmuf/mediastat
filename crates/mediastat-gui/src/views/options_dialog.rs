@@ -379,13 +379,14 @@ impl OptionsDialogState {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(t("Columnas visibles del árbol:", "Visible tree columns:"));
-            let col_names: [(usize, &str); 7] = [
+            let col_names: [(usize, &str); 8] = [
                 (1, t("% Barra", "% Bar")),
                 (2, t("Tamaño Lógico", "Logical Size")),
                 (3, t("En Disco", "On Disk")),
                 (4, t("Ficheros", "Files")),
                 (5, t("Atrib.", "Attrs")),
                 (6, t("Propietario", "Owner")),
+                (8, t("Creado", "Created")),
                 (7, t("Modificado", "Modified")),
             ];
             for (idx, lbl) in col_names {
@@ -520,8 +521,16 @@ impl OptionsDialogState {
             }
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(t("Filtro por antigüedad:", "Age filter:"));
+            egui::ComboBox::from_id_salt("flt_age_field")
+                .width(110.0)
+                .selected_text(f.age_field.short_label())
+                .show_ui(ui, |ui| {
+                    for df in mediastat_core::DateFilterField::ALL {
+                        ui.selectable_value(&mut f.age_field, df, df.label());
+                    }
+                });
             egui::ComboBox::from_id_salt("flt_age_cmp")
                 .selected_text(match f.age_cmp {
                     AgeComparison::Ignore => t("Ignorar", "Ignore"),

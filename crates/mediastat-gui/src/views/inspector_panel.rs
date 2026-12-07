@@ -1,8 +1,9 @@
-use egui::{RichText, Ui};
+use ahash::AHashSet;
+use egui::{Modifiers, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{
     format_bytes, format_count, format_timestamp_opts, is_previewable_image_ext, t, AppSettings,
-    FileCategory, NodeFlags, NodeId, ScanTree, SizeMetric, TreemapOptions,
+    ExtensionInfo, FileCategory, NodeFlags, NodeId, ScanTree, SizeMetric, TreemapOptions,
 };
 use mediastat_scanner::{resolve_owner_single, resolve_to_unc_path};
 
@@ -13,6 +14,7 @@ use crate::shell_actions::{
 };
 use crate::theme::UiPalette;
 use crate::treemap::{draw_mini_cushion_rect, extension_display_color};
+use crate::views::search_view::format_ext_token;
 use crate::views::sort_header_button;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,23 +32,185 @@ pub enum ExtSortColumn {
 }
 
 pub struct ExtensionsScope<'a> {
-    pub entries: &'a [mediastat_core::ExtensionInfo],
+    pub entries: &'a [ExtensionInfo],
     pub total_logical_bytes: u64,
     pub total_allocated_bytes: u64,
     pub total_files: u64,
     pub filter_summary: String,
+    pub has_include_exts: bool,
 }
 
 pub enum RightPanelAction {
-    SearchExtension(String),
-    FilterSearchByExtension(String),
-    CopyExtensionsTsv(String),
+    SearchExtensions(Vec<String>),
+    FilterSearchIncludeExtensions {
+        exts: Vec<String>,
+        append: bool,
+    },
+    FilterSearchExcludeExtensions(Vec<String>),
+    ExportExtensionFiles {
+        ext_ids: Vec<u16>,
+        use_search_scope: bool,
+    },
+    ExcludeExtensionsInPreScan(Vec<String>),
+    CopyExtensionsText {
+        text: String,
+        is_tsv: bool,
+    },
     Node(NodeAction),
+}
+
+/// Multi-selection state for the Extensions panel (checkboxes, Ctrl+Click, Shift+Click range,
+/// category selection, and simultaneous Map highlighting).
+#[derive(Debug, Clone)]
+pub struct ExtensionSelectionState {
+    selected: AHashSet<u16>,
+    order: Vec<u16>,
+    anchor: Option<u16>,
+    pub highlight_on_map: bool,
+}
+
+impl Default for ExtensionSelectionState {
+    fn default() -> Self {
+        Self {
+            selected: AHashSet::new(),
+            order: Vec::new(),
+            anchor: None,
+            highlight_on_map: true,
+        }
+    }
+}
+
+impl ExtensionSelectionState {
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.selected.len()
+    }
+
+    pub fn contains(&self, id: u16) -> bool {
+        self.selected.contains(&id)
+    }
+
+    pub fn ids(&self) -> &[u16] {
+        &self.order
+    }
+
+    pub fn selected_set(&self) -> &AHashSet<u16> {
+        &self.selected
+    }
+
+    pub fn clear(&mut self) {
+        self.selected.clear();
+        self.order.clear();
+        self.anchor = None;
+    }
+
+    pub fn select_single(&mut self, id: u16) {
+        self.selected.clear();
+        self.order.clear();
+        self.selected.insert(id);
+        self.order.push(id);
+        self.anchor = Some(id);
+    }
+
+    pub fn toggle(&mut self, id: u16) {
+        if self.selected.remove(&id) {
+            self.order.retain(|&x| x != id);
+            if self.anchor == Some(id) {
+                self.anchor = self.order.last().copied();
+            }
+        } else {
+            self.selected.insert(id);
+            self.order.push(id);
+            self.anchor = Some(id);
+        }
+    }
+
+    pub fn set_checked(&mut self, id: u16, checked: bool) {
+        if checked {
+            if self.selected.insert(id) {
+                self.order.push(id);
+            }
+            self.anchor = Some(id);
+        } else if self.selected.remove(&id) {
+            self.order.retain(|&x| x != id);
+            if self.anchor == Some(id) {
+                self.anchor = self.order.last().copied();
+            }
+        }
+    }
+
+    pub fn handle_click(&mut self, id: u16, mods: Modifiers, visible_ids: &[u16]) {
+        if mods.shift {
+            let anchor = self.anchor.unwrap_or(id);
+            let pos_a = visible_ids.iter().position(|&x| x == anchor);
+            let pos_b = visible_ids.iter().position(|&x| x == id);
+            if let (Some(a), Some(b)) = (pos_a, pos_b) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                if !mods.ctrl && !mods.command {
+                    self.selected.clear();
+                    self.order.clear();
+                }
+                for &vid in &visible_ids[lo..=hi] {
+                    if self.selected.insert(vid) {
+                        self.order.push(vid);
+                    }
+                }
+                return;
+            }
+        }
+        if mods.ctrl || mods.command {
+            self.toggle(id);
+        } else if self.len() == 1 && self.contains(id) {
+            // Classic WinDirStat single-click toggle off
+            self.clear();
+        } else {
+            self.select_single(id);
+        }
+    }
+
+    /// Preserve multi-selection when right-clicking an already-selected extension,
+    /// otherwise switch selection to the clicked extension.
+    pub fn ensure_for_context_menu(&mut self, id: u16) {
+        if !self.contains(id) {
+            self.select_single(id);
+        }
+    }
+
+    pub fn select_all(&mut self, visible_ids: &[u16]) {
+        for &id in visible_ids {
+            if self.selected.insert(id) {
+                self.order.push(id);
+            }
+        }
+        if let Some(&last) = visible_ids.last() {
+            self.anchor = Some(last);
+        }
+    }
+
+    pub fn invert(&mut self, visible_ids: &[u16]) {
+        for &id in visible_ids {
+            self.toggle(id);
+        }
+    }
+
+    pub fn select_category(&mut self, cat: FileCategory, visible_entries: &[&ExtensionInfo]) {
+        self.clear();
+        for info in visible_entries {
+            if FileCategory::from_extension(&info.ext) == cat && self.selected.insert(info.id) {
+                self.order.push(info.id);
+            }
+        }
+        self.anchor = self.order.last().copied();
+    }
 }
 
 pub struct RightPanelState {
     pub active_tab: RightTab,
-    pub highlighted_ext_id: Option<u16>,
+    pub ext_selection: ExtensionSelectionState,
+    pub ext_filter_query: String,
     pub ext_sort_col: ExtSortColumn,
     pub ext_sort_desc: bool,
     pub force_global_extensions: bool,
@@ -59,7 +223,8 @@ impl Default for RightPanelState {
     fn default() -> Self {
         Self {
             active_tab: RightTab::Extensions,
-            highlighted_ext_id: None,
+            ext_selection: ExtensionSelectionState::default(),
+            ext_filter_query: String::new(),
             ext_sort_col: ExtSortColumn::Size,
             ext_sort_desc: true,
             force_global_extensions: false,
@@ -71,6 +236,20 @@ impl Default for RightPanelState {
 }
 
 impl RightPanelState {
+    /// Active extension IDs to highlight on Treemap / Sunburst / Flame Graph.
+    pub fn highlighted_ext_ids(&self) -> Option<&AHashSet<u16>> {
+        if self.ext_selection.highlight_on_map && !self.ext_selection.is_empty() {
+            Some(self.ext_selection.selected_set())
+        } else {
+            None
+        }
+    }
+
+    /// Clear transient extension selection/filter state when a new scan or snapshot is loaded.
+    pub fn clear_for_new_tree(&mut self) {
+        self.ext_selection.clear();
+        self.ext_filter_query.clear();
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -161,9 +340,12 @@ impl RightPanelState {
         group_minor: bool,
         search_scope: Option<ExtensionsScope<'_>>,
     ) -> Option<RightPanelAction> {
-        let mut action = None;
+        let mut action: Option<RightPanelAction> = None;
         let using_search_scope = search_scope.is_some() && !self.force_global_extensions;
-        let (total, mut exts): (u64, Vec<&mediastat_core::ExtensionInfo>) =
+        let has_include_exts = search_scope
+            .as_ref()
+            .is_some_and(|sc| sc.has_include_exts);
+        let (total, scope_pool): (u64, Vec<&ExtensionInfo>) =
             if let Some(sc) = search_scope.as_ref().filter(|_| !self.force_global_extensions) {
                 let tot = match metric {
                     SizeMetric::Logical => sc.total_logical_bytes,
@@ -182,11 +364,26 @@ impl RightPanelState {
                 )
             };
 
+        let filter_q = self
+            .ext_filter_query
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let mut exts: Vec<&ExtensionInfo> = if filter_q.is_empty() {
+            scope_pool.clone()
+        } else {
+            scope_pool
+                .iter()
+                .copied()
+                .filter(|e| ext_matches_quick_filter(e, &filter_q))
+                .collect()
+        };
+
         sort_extensions(&mut exts, metric, self.ext_sort_col, self.ext_sort_desc);
 
         let mut minor_count = 0u64;
         let mut minor_bytes = 0u64;
-        if group_minor {
+        if group_minor && filter_q.is_empty() {
             let threshold = total / 1000; // <0.1%
             exts.retain(|e| {
                 let b = ext_bytes_for_metric(e, metric);
@@ -199,6 +396,15 @@ impl RightPanelState {
                 }
             });
         }
+
+        // Resolve selected entries in the active scope (preserves selection across quick filter typing)
+        let selected_entries: Vec<&ExtensionInfo> = self
+            .ext_selection
+            .ids()
+            .iter()
+            .filter_map(|&id| scope_pool.iter().copied().find(|e| e.id == id))
+            .collect();
+        let visible_ids: Vec<u16> = exts.iter().map(|e| e.id).collect();
 
         let pal = UiPalette::of(ui);
         if let Some(sc) = &search_scope {
@@ -250,9 +456,16 @@ impl RightPanelState {
                                     ))
                                     .clicked()
                             {
-                                action = Some(RightPanelAction::CopyExtensionsTsv(
-                                    format_extensions_tsv(&exts, total, metric, minor_count, minor_bytes),
-                                ));
+                                action = Some(RightPanelAction::CopyExtensionsText {
+                                    text: format_extensions_tsv(
+                                        &exts,
+                                        total,
+                                        metric,
+                                        minor_count,
+                                        minor_bytes,
+                                    ),
+                                    is_tsv: true,
+                                });
                             }
                         } else {
                             ui.label(
@@ -286,40 +499,188 @@ impl RightPanelState {
             ui.add_space(4.0);
         }
 
-        if self.highlighted_ext_id.is_some() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(t(
-                        "Resaltando extensión en Mapa",
-                        "Highlighting extension on Map",
-                    ))
-                    .small()
-                    .strong()
-                    .color(pal.warning),
+        // Quick inline filter bar (essential for scans with hundreds of extensions)
+        if !scope_pool.is_empty() {
+            ui.horizontal(|ui| {
+                let clear_w = if self.ext_filter_query.is_empty() {
+                    0.0
+                } else {
+                    24.0
+                };
+                let avail = (ui.available_width() - clear_w - 6.0).max(90.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ext_filter_query)
+                        .hint_text(t(
+                            "🔎 Filtrar ext. o categoría...",
+                            "🔎 Filter ext. or category...",
+                        ))
+                        .desired_width(avail),
                 );
-                if ui.small_button(t("Quitar", "Clear")).clicked() {
-                    self.highlighted_ext_id = None;
+                if !self.ext_filter_query.is_empty()
+                    && ui
+                        .small_button("✕")
+                        .on_hover_text(t("Limpiar filtro rápido", "Clear quick filter"))
+                        .clicked()
+                {
+                    self.ext_filter_query.clear();
                 }
             });
+            ui.add_space(3.0);
+        }
+
+        // Combined selection summary bar + instant batch actions
+        if !selected_entries.is_empty() {
+            let sel_bytes: u64 = selected_entries
+                .iter()
+                .map(|e| ext_bytes_for_metric(e, metric))
+                .sum();
+            let sel_files: u64 = selected_entries.iter().map(|e| e.file_count).sum();
+            let sel_pct = (sel_bytes as f64 / total as f64) * 100.0;
+            let sel_ext_names: Vec<String> =
+                selected_entries.iter().map(|e| e.ext.clone()).collect();
+            let sel_ext_ids: Vec<u16> = selected_entries.iter().map(|e| e.id).collect();
+            let accent = if self.ext_selection.highlight_on_map {
+                pal.warning
+            } else {
+                pal.accent
+            };
+            egui::Frame::NONE
+                .fill(pal.chip_fill(accent))
+                .stroke(pal.chip_stroke(accent))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
+                    ui.spacing_mut().interact_size.y = 20.0;
+                    ui.label(
+                        RichText::new(format!(
+                            "✓ {} {} · {} ({sel_pct:.1}%) · {} {}",
+                            format_count(selected_entries.len() as u64),
+                            t("ext.", "exts"),
+                            format_bytes(sel_bytes),
+                            format_count(sel_files),
+                            t("fich.", "files"),
+                        ))
+                        .small()
+                        .strong()
+                        .color(accent),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if using_search_scope {
+                            if ui
+                                .button(t("🎯 Filtrar", "🎯 Filter"))
+                                .on_hover_text(t(
+                                    "Filtrar la búsqueda actual por las extensiones seleccionadas",
+                                    "Filter current search to the selected extensions",
+                                ))
+                                .clicked()
+                            {
+                                action = Some(RightPanelAction::FilterSearchIncludeExtensions {
+                                    exts: sel_ext_names.clone(),
+                                    append: false,
+                                });
+                            }
+                        } else if ui
+                            .button(t("🔍 Buscar", "🔍 Search"))
+                            .on_hover_text(t(
+                                "Buscar todos los ficheros de las extensiones seleccionadas",
+                                "Search all files matching the selected extensions",
+                            ))
+                            .clicked()
+                        {
+                            action = Some(RightPanelAction::SearchExtensions(sel_ext_names.clone()));
+                        }
+                        if ui
+                            .button(t("🚫 Excluir", "🚫 Exclude"))
+                            .on_hover_text(t(
+                                "Excluir las extensiones seleccionadas en Búsqueda",
+                                "Exclude the selected extensions in Search",
+                            ))
+                            .clicked()
+                        {
+                            action = Some(RightPanelAction::FilterSearchExcludeExtensions(
+                                sel_ext_names.clone(),
+                            ));
+                        }
+                        if ui
+                            .button("📤")
+                            .on_hover_text(t(
+                                "Exportar ficheros de las extensiones seleccionadas (Excel .xlsx / CSV / ...)",
+                                "Export files of the selected extensions (Excel .xlsx / CSV / ...)",
+                            ))
+                            .clicked()
+                        {
+                            action = Some(RightPanelAction::ExportExtensionFiles {
+                                ext_ids: sel_ext_ids.clone(),
+                                use_search_scope: using_search_scope,
+                            });
+                        }
+                        let map_lbl = if self.ext_selection.highlight_on_map {
+                            t("🎨 Mapa ✓", "🎨 Map ✓")
+                        } else {
+                            t("🎨 Mapa", "🎨 Map")
+                        };
+                        if ui
+                            .selectable_label(self.ext_selection.highlight_on_map, map_lbl)
+                            .on_hover_text(t(
+                                "Activar o pausar el resaltado de extensiones seleccionadas en el Mapa",
+                                "Toggle highlighting of selected extensions on the Map",
+                            ))
+                            .clicked()
+                        {
+                            self.ext_selection.highlight_on_map =
+                                !self.ext_selection.highlight_on_map;
+                        }
+                        if ui
+                            .button("✕")
+                            .on_hover_text(t(
+                                "Limpiar selección de extensiones",
+                                "Clear extension selection",
+                            ))
+                            .clicked()
+                        {
+                            self.ext_selection.clear();
+                        }
+                    });
+                });
+            ui.add_space(4.0);
         }
 
         let extra_minor_row = usize::from(minor_count > 0);
         let total_rows = exts.len() + extra_minor_row;
-        if using_search_scope && total_rows == 0 {
+        if total_rows == 0 {
             ui.vertical_centered(|ui| {
                 ui.add_space(28.0);
-                ui.label(
-                    RichText::new(t(
+                let msg = if !filter_q.is_empty() {
+                    t(
+                        "No hay extensiones que coincidan con el filtro rápido.",
+                        "No extensions match the quick filter.",
+                    )
+                } else if using_search_scope {
+                    t(
                         "No hay ficheros que coincidan con los filtros de búsqueda actuales.",
                         "No files match the current search filters.",
-                    ))
-                    .weak(),
-                );
+                    )
+                } else {
+                    t("Sin extensiones.", "No extensions.")
+                };
+                ui.label(RichText::new(msg).weak());
             });
             return action;
         }
 
+        let all_visible_selected = !visible_ids.is_empty()
+            && visible_ids
+                .iter()
+                .all(|&id| self.ext_selection.contains(id));
+
         let mut sort_clicked: Option<ExtSortColumn> = None;
+        let mut master_toggle: Option<bool> = None;
+        let mut pending_check: Option<(u16, bool)> = None;
+        let mut pending_click: Option<(u16, Modifiers)> = None;
+        let mut pending_dblclick: Option<String> = None;
+        let mut pending_rclick: Option<u16> = None;
+        let mut pending_sel_op: Option<ExtSelectionOp> = None;
 
         egui::ScrollArea::horizontal()
             .id_salt("ext_table_hscroll")
@@ -331,11 +692,25 @@ impl RightPanelState {
             .min_scrolled_height(0.0)
             .auto_shrink([false, false])
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::initial(104.0).at_least(72.0))
-            .column(Column::initial(84.0).at_least(66.0))
-            .column(Column::initial(56.0).at_least(44.0))
-            .column(Column::remainder().at_least(64.0))
+            .column(Column::exact(24.0)) // Multi-select checkbox
+            .column(Column::initial(98.0).at_least(70.0))
+            .column(Column::initial(80.0).at_least(62.0))
+            .column(Column::initial(52.0).at_least(42.0))
+            .column(Column::remainder().at_least(60.0))
             .header(24.0, |mut h| {
+                h.col(|ui| {
+                    let mut all_chk = all_visible_selected;
+                    if ui
+                        .checkbox(&mut all_chk, "")
+                        .on_hover_text(t(
+                            "Seleccionar / deseleccionar todas las extensiones visibles",
+                            "Select / deselect all visible extensions",
+                        ))
+                        .changed()
+                    {
+                        master_toggle = Some(all_chk);
+                    }
+                });
                 h.col(|ui| {
                     if sort_header_button(ui, "Ext", self.ext_sort_col == ExtSortColumn::Ext, self.ext_sort_desc) {
                         sort_clicked = Some(ExtSortColumn::Ext);
@@ -361,6 +736,7 @@ impl RightPanelState {
                 body.rows(22.0, total_rows, |mut row| {
                     let ri = row.index();
                     if ri >= exts.len() {
+                        row.col(|_| {});
                         row.col(|ui| {
                             ui.label(RichText::new(t("<Otros>", "<Others>")).italics().weak());
                         });
@@ -376,100 +752,197 @@ impl RightPanelState {
                         return;
                     }
                     let info = exts[ri];
-                    let bytes = match metric {
-                        SizeMetric::Logical => info.total_logical_bytes,
-                        SizeMetric::AllocatedOnDisk => info.total_allocated_bytes,
-                    };
-                    let is_hl = self.highlighted_ext_id == Some(info.id);
-                    row.set_selected(is_hl);
+                    let bytes = ext_bytes_for_metric(info, metric);
+                    let is_sel = self.ext_selection.contains(info.id);
+                    row.set_selected(is_sel);
 
+                    let cat = FileCategory::from_extension(&info.ext);
+                    let name = ext_display_name(&info.ext);
+                    let hover_tip = format!(
+                        "{} {} — {}",
+                        cat.icon(),
+                        cat.label(),
+                        t(
+                            "Clic/Ctrl/Shift para multi-seleccionar · Doble clic para filtrar/buscar · Clic derecho para acciones",
+                            "Click/Ctrl/Shift to multi-select · Double-click to filter/search · Right-click for actions"
+                        )
+                    );
+
+                    // Precompute context menu targets for this row (respects active multi-selection)
+                    let menu_targets: Vec<&ExtensionInfo> = if is_sel && !selected_entries.is_empty() {
+                        selected_entries.clone()
+                    } else {
+                        vec![info]
+                    };
+
+                    // Col 0: Checkbox
+                    row.col(|ui| {
+                        let mut chk = is_sel;
+                        if ui.checkbox(&mut chk, "").changed() {
+                            pending_check = Some((info.id, chk));
+                        }
+                    });
+
+                    // Col 1: Cushion + Extension name
                     row.col(|ui| {
                         let rgb = extension_display_color(tree, info.id, opts);
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(14.0, 12.0), egui::Sense::hover());
                         draw_mini_cushion_rect(ui.painter(), rect, rgb, opts);
 
-                        let cat = FileCategory::from_extension(&info.ext);
-                        let name = if info.ext.is_empty() {
-                            t("(sin ext)", "(no ext)").to_string()
-                        } else {
-                            format!(".{}", info.ext)
-                        };
                         let resp = ui
-                            .selectable_label(is_hl, &name)
-                            .on_hover_text(format!(
-                                "{} {} — {}",
-                                cat.icon(),
-                                cat.label(),
-                                t(
-                                    "Clic para resaltar · Clic derecho para buscar",
-                                    "Click to highlight · Right-click to search"
-                                )
-                            ));
-                        if resp.clicked() {
-                            self.highlighted_ext_id = if is_hl { None } else { Some(info.id) };
-                        }
-                        resp.context_menu(|ui| {
-                            if using_search_scope
-                                && !info.ext.is_empty()
-                                && ui
-                                    .button(format!(
-                                        "🎯 {} {name}",
-                                        t("Filtrar búsqueda actual por", "Filter current search by")
-                                    ))
-                                    .clicked()
-                            {
-                                action =
-                                    Some(RightPanelAction::FilterSearchByExtension(info.ext.clone()));
-                                ui.close_menu();
-                            }
-                            if !info.ext.is_empty()
-                                && ui
-                                    .button(format!(
-                                        "🔎 {} {name}",
-                                        t("Buscar todos los", "Search all")
-                                    ))
-                                    .clicked()
-                            {
-                                action = Some(RightPanelAction::SearchExtension(info.ext.clone()));
-                                ui.close_menu();
-                            }
-                            if ui
-                                .button(t("🎨 Resaltar en el Mapa", "🎨 Highlight on Map"))
-                                .clicked()
-                            {
-                                self.highlighted_ext_id = Some(info.id);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui
-                                .button(t(
-                                    "📊 Copiar tabla de extensiones (TSV)",
-                                    "📊 Copy extensions table (TSV)",
-                                ))
-                                .clicked()
-                            {
-                                action = Some(RightPanelAction::CopyExtensionsTsv(
-                                    format_extensions_tsv(&exts, total, metric, minor_count, minor_bytes),
-                                ));
-                                ui.close_menu();
-                            }
-                        });
+                            .selectable_label(is_sel, &name)
+                            .on_hover_text(&hover_tip);
+                        wire_ext_cell_response(
+                            resp,
+                            info,
+                            cat,
+                            &menu_targets,
+                            &exts,
+                            total,
+                            metric,
+                            minor_count,
+                            minor_bytes,
+                            using_search_scope,
+                            has_include_exts,
+                            &self.ext_selection,
+                            &mut pending_click,
+                            &mut pending_dblclick,
+                            &mut pending_rclick,
+                            &mut pending_sel_op,
+                            &mut action,
+                        );
                     });
+
+                    // Col 2: Size
                     row.col(|ui| {
-                        ui.label(format_bytes(bytes));
+                        let resp = ui.add(
+                            egui::Label::new(format_bytes(bytes)).sense(egui::Sense::click()),
+                        );
+                        wire_ext_cell_response(
+                            resp,
+                            info,
+                            cat,
+                            &menu_targets,
+                            &exts,
+                            total,
+                            metric,
+                            minor_count,
+                            minor_bytes,
+                            using_search_scope,
+                            has_include_exts,
+                            &self.ext_selection,
+                            &mut pending_click,
+                            &mut pending_dblclick,
+                            &mut pending_rclick,
+                            &mut pending_sel_op,
+                            &mut action,
+                        );
                     });
+
+                    // Col 3: %
                     row.col(|ui| {
                         let pct = (bytes as f64 / total as f64) * 100.0;
-                        ui.label(format!("{pct:.1}%"));
+                        let resp = ui.add(
+                            egui::Label::new(format!("{pct:.1}%")).sense(egui::Sense::click()),
+                        );
+                        wire_ext_cell_response(
+                            resp,
+                            info,
+                            cat,
+                            &menu_targets,
+                            &exts,
+                            total,
+                            metric,
+                            minor_count,
+                            minor_bytes,
+                            using_search_scope,
+                            has_include_exts,
+                            &self.ext_selection,
+                            &mut pending_click,
+                            &mut pending_dblclick,
+                            &mut pending_rclick,
+                            &mut pending_sel_op,
+                            &mut action,
+                        );
                     });
+
+                    // Col 4: Files
                     row.col(|ui| {
-                        ui.label(format_count(info.file_count));
+                        let resp = ui.add(
+                            egui::Label::new(format_count(info.file_count))
+                                .sense(egui::Sense::click()),
+                        );
+                        wire_ext_cell_response(
+                            resp,
+                            info,
+                            cat,
+                            &menu_targets,
+                            &exts,
+                            total,
+                            metric,
+                            minor_count,
+                            minor_bytes,
+                            using_search_scope,
+                            has_include_exts,
+                            &self.ext_selection,
+                            &mut pending_click,
+                            &mut pending_dblclick,
+                            &mut pending_rclick,
+                            &mut pending_sel_op,
+                            &mut action,
+                        );
                     });
                 });
             });
             });
 
+        if let Some(chk_all) = master_toggle {
+            if chk_all {
+                self.ext_selection.select_all(&visible_ids);
+            } else {
+                for &id in &visible_ids {
+                    self.ext_selection.set_checked(id, false);
+                }
+            }
+        }
+        if let Some((id, chk)) = pending_check {
+            self.ext_selection.set_checked(id, chk);
+        }
+        if let Some((id, mods)) = pending_click {
+            self.ext_selection.handle_click(id, mods, &visible_ids);
+        }
+        if let Some(id) = pending_rclick {
+            self.ext_selection.ensure_for_context_menu(id);
+        }
+        if let Some(op) = pending_sel_op {
+            match op {
+                ExtSelectionOp::SelectAllVisible => self.ext_selection.select_all(&visible_ids),
+                ExtSelectionOp::InvertVisible => self.ext_selection.invert(&visible_ids),
+                ExtSelectionOp::SelectCategory(cat) => {
+                    self.ext_selection.select_category(cat, &exts);
+                }
+                ExtSelectionOp::Clear => self.ext_selection.clear(),
+                ExtSelectionOp::HighlightSet(id, enable) => {
+                    if enable {
+                        self.ext_selection.ensure_for_context_menu(id);
+                        self.ext_selection.highlight_on_map = true;
+                    } else {
+                        self.ext_selection.highlight_on_map = false;
+                    }
+                }
+            }
+        }
+        if let Some(ext) = pending_dblclick {
+            action = Some(if using_search_scope {
+                RightPanelAction::FilterSearchIncludeExtensions {
+                    exts: vec![ext],
+                    append: false,
+                }
+            } else {
+                RightPanelAction::SearchExtensions(vec![ext])
+            });
+        }
         if let Some(col) = sort_clicked {
             if self.ext_sort_col == col {
                 self.ext_sort_desc = !self.ext_sort_desc;
@@ -770,6 +1243,12 @@ impl RightPanelState {
                             format_count(ds.total_dirs)
                         ));
                         ui.end_row();
+                        ui.strong(t("Creado:", "Created:"));
+                        ui.label(format_timestamp_opts(
+                            tree.effective_ctime(nid),
+                            show_seconds,
+                        ));
+                        ui.end_row();
                         ui.strong(t("Modificado:", "Modified:"));
                         ui.label(format_timestamp_opts(
                             ds.max_mtime.max(tree.mtimes[nid.index()]),
@@ -854,6 +1333,12 @@ impl RightPanelState {
                         attrs_str
                     });
                     ui.end_row();
+                    ui.strong(t("Creado:", "Created:"));
+                    ui.label(format_timestamp_opts(
+                        tree.effective_ctime(nid),
+                        show_seconds,
+                    ));
+                    ui.end_row();
                     ui.strong(t("Modificado:", "Modified:"));
                     ui.label(format_timestamp_opts(
                         tree.mtimes[nid.index()],
@@ -910,7 +1395,326 @@ impl RightPanelState {
     }
 }
 
-fn ext_bytes_for_metric(e: &mediastat_core::ExtensionInfo, metric: SizeMetric) -> u64 {
+#[derive(Debug, Clone, Copy)]
+enum ExtSelectionOp {
+    SelectAllVisible,
+    InvertVisible,
+    SelectCategory(FileCategory),
+    Clear,
+    HighlightSet(u16, bool),
+}
+
+fn ext_display_name(ext: &str) -> String {
+    if ext.is_empty() {
+        t("(sin ext)", "(no ext)").to_string()
+    } else {
+        format!(".{ext}")
+    }
+}
+
+fn ext_matches_quick_filter(info: &ExtensionInfo, filter_q: &str) -> bool {
+    if filter_q.is_empty() {
+        return true;
+    }
+    if info.ext.is_empty() {
+        if "(sin ext)".contains(filter_q)
+            || "(no ext)".contains(filter_q)
+            || "<none>".contains(filter_q)
+        {
+            return true;
+        }
+    } else if info.ext.contains(filter_q) {
+        return true;
+    }
+    let cat = FileCategory::from_extension(&info.ext);
+    cat.label().to_ascii_lowercase().contains(filter_q)
+        || cat.short_label().to_ascii_lowercase().contains(filter_q)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wire_ext_cell_response(
+    resp: egui::Response,
+    info: &ExtensionInfo,
+    cat: FileCategory,
+    menu_targets: &[&ExtensionInfo],
+    all_visible_exts: &[&ExtensionInfo],
+    total: u64,
+    metric: SizeMetric,
+    minor_count: u64,
+    minor_bytes: u64,
+    using_search_scope: bool,
+    has_include_exts: bool,
+    ext_selection: &ExtensionSelectionState,
+    pending_click: &mut Option<(u16, Modifiers)>,
+    pending_dblclick: &mut Option<String>,
+    pending_rclick: &mut Option<u16>,
+    pending_sel_op: &mut Option<ExtSelectionOp>,
+    action: &mut Option<RightPanelAction>,
+) {
+    if resp.double_clicked() {
+        *pending_dblclick = Some(info.ext.clone());
+    } else if resp.clicked() {
+        *pending_click = Some((info.id, resp.ctx.input(|i| i.modifiers)));
+    }
+    if resp.secondary_clicked() {
+        *pending_rclick = Some(info.id);
+    }
+
+    resp.context_menu(|ui| {
+        let count = menu_targets.len();
+        let target_lbl = if count == 1 {
+            ext_display_name(&menu_targets[0].ext)
+        } else {
+            format!("{count} {}", t("ext. seleccionadas", "selected exts"))
+        };
+        let target_exts: Vec<String> = menu_targets.iter().map(|e| e.ext.clone()).collect();
+        let target_ids: Vec<u16> = menu_targets.iter().map(|e| e.id).collect();
+        let non_empty_exts: Vec<String> = menu_targets
+            .iter()
+            .filter(|e| !e.ext.is_empty())
+            .map(|e| e.ext.clone())
+            .collect();
+
+        if count > 1 {
+            let sum_b: u64 = menu_targets
+                .iter()
+                .map(|e| ext_bytes_for_metric(e, metric))
+                .sum();
+            let sum_f: u64 = menu_targets.iter().map(|e| e.file_count).sum();
+            ui.label(
+                RichText::new(format!(
+                    "{count} {} · {} · {} {}",
+                    t("ext.", "exts"),
+                    format_bytes(sum_b),
+                    format_count(sum_f),
+                    t("fich.", "files"),
+                ))
+                .small()
+                .strong(),
+            );
+            ui.separator();
+        }
+
+        // 1. Search & filter actions
+        if using_search_scope {
+            if ui
+                .button(format!(
+                    "🎯 {} {target_lbl}",
+                    t("Filtrar búsqueda actual por", "Filter current search by")
+                ))
+                .clicked()
+            {
+                *action = Some(RightPanelAction::FilterSearchIncludeExtensions {
+                    exts: target_exts.clone(),
+                    append: false,
+                });
+                ui.close_menu();
+            }
+            if has_include_exts
+                && ui
+                    .button(format!(
+                        "➕ {} {target_lbl}",
+                        t("Añadir al filtro actual:", "Append to current filter:")
+                    ))
+                    .clicked()
+            {
+                *action = Some(RightPanelAction::FilterSearchIncludeExtensions {
+                    exts: target_exts.clone(),
+                    append: true,
+                });
+                ui.close_menu();
+            }
+            if ui
+                .button(format!(
+                    "🚫 {} {target_lbl}",
+                    t("Excluir de la búsqueda actual:", "Exclude from current search:")
+                ))
+                .clicked()
+            {
+                *action = Some(RightPanelAction::FilterSearchExcludeExtensions(
+                    target_exts.clone(),
+                ));
+                ui.close_menu();
+            }
+        }
+        if ui
+            .button(format!(
+                "🔎 {} {target_lbl}",
+                t("Buscar todos los ficheros de", "Search all files of")
+            ))
+            .clicked()
+        {
+            *action = Some(RightPanelAction::SearchExtensions(target_exts.clone()));
+            ui.close_menu();
+        }
+        if !using_search_scope
+            && ui
+                .button(format!(
+                    "🚫 {} {target_lbl}",
+                    t("Buscar excluyendo", "Search excluding")
+                ))
+                .clicked()
+        {
+            *action = Some(RightPanelAction::FilterSearchExcludeExtensions(
+                target_exts.clone(),
+            ));
+            ui.close_menu();
+        }
+
+        ui.separator();
+
+        // 2. Map highlighting, export & clipboard
+        let is_actively_highlighted =
+            ext_selection.highlight_on_map && ext_selection.contains(info.id);
+        if is_actively_highlighted {
+            if ui
+                .button(t("🎨 Pausar resaltado en Mapa", "🎨 Pause Map highlight"))
+                .clicked()
+            {
+                *pending_sel_op = Some(ExtSelectionOp::HighlightSet(info.id, false));
+                ui.close_menu();
+            }
+        } else if ui
+            .button(format!(
+                "🎨 {} {target_lbl}",
+                t("Resaltar en Mapa:", "Highlight on Map:")
+            ))
+            .clicked()
+        {
+            *pending_sel_op = Some(ExtSelectionOp::HighlightSet(info.id, true));
+            ui.close_menu();
+        }
+
+        if ui
+            .button(format!(
+                "📤 {} {target_lbl} (.xlsx / CSV...)",
+                t("Exportar ficheros de", "Export files of")
+            ))
+            .clicked()
+        {
+            *action = Some(RightPanelAction::ExportExtensionFiles {
+                ext_ids: target_ids,
+                use_search_scope: using_search_scope,
+            });
+            ui.close_menu();
+        }
+
+        if ui
+            .button(t(
+                "📋 Copiar lista de extensiones",
+                "📋 Copy extension list",
+            ))
+            .clicked()
+        {
+            let csv = target_exts
+                .iter()
+                .map(|e| format_ext_token(e))
+                .collect::<Vec<_>>()
+                .join(", ");
+            *action = Some(RightPanelAction::CopyExtensionsText {
+                text: csv,
+                is_tsv: false,
+            });
+            ui.close_menu();
+        }
+
+        if count > 1
+            && ui
+                .button(format!(
+                    "📊 {} ({count})",
+                    t("Copiar tabla TSV (seleccionadas)", "Copy TSV table (selected)")
+                ))
+                .clicked()
+        {
+            *action = Some(RightPanelAction::CopyExtensionsText {
+                text: format_extensions_tsv(menu_targets, total, metric, 0, 0),
+                is_tsv: true,
+            });
+            ui.close_menu();
+        }
+        if ui
+            .button(t(
+                "📊 Copiar tabla completa (TSV)",
+                "📊 Copy full table (TSV)",
+            ))
+            .clicked()
+        {
+            *action = Some(RightPanelAction::CopyExtensionsText {
+                text: format_extensions_tsv(
+                    all_visible_exts,
+                    total,
+                    metric,
+                    minor_count,
+                    minor_bytes,
+                ),
+                is_tsv: true,
+            });
+            ui.close_menu();
+        }
+
+        ui.separator();
+
+        // 3. Quick selection helpers
+        if ui
+            .button(format!(
+                "☑ {} ({})",
+                t("Seleccionar todas las visibles", "Select all visible"),
+                format_count(all_visible_exts.len() as u64)
+            ))
+            .clicked()
+        {
+            *pending_sel_op = Some(ExtSelectionOp::SelectAllVisible);
+            ui.close_menu();
+        }
+        if ui
+            .button(t("⇄ Invertir selección", "⇄ Invert selection"))
+            .clicked()
+        {
+            *pending_sel_op = Some(ExtSelectionOp::InvertVisible);
+            ui.close_menu();
+        }
+        if ui
+            .button(format!(
+                "🏷 {} {} {}",
+                t("Seleccionar categoría", "Select category"),
+                cat.icon(),
+                cat.short_label()
+            ))
+            .clicked()
+        {
+            *pending_sel_op = Some(ExtSelectionOp::SelectCategory(cat));
+            ui.close_menu();
+        }
+        if !ext_selection.is_empty()
+            && ui
+                .button(t("✕ Limpiar selección", "✕ Clear selection"))
+                .clicked()
+        {
+            *pending_sel_op = Some(ExtSelectionOp::Clear);
+            ui.close_menu();
+        }
+
+        // 4. Pre-scan exclusion filter
+        if !non_empty_exts.is_empty() {
+            ui.separator();
+            if ui
+                .button(format!(
+                    "🛑 {} (*.ext)",
+                    t(
+                        "Excluir en futuros escaneos",
+                        "Exclude from future scans"
+                    )
+                ))
+                .clicked()
+            {
+                *action = Some(RightPanelAction::ExcludeExtensionsInPreScan(non_empty_exts));
+                ui.close_menu();
+            }
+        }
+    });
+}
+
+fn ext_bytes_for_metric(e: &ExtensionInfo, metric: SizeMetric) -> u64 {
     match metric {
         SizeMetric::Logical => e.total_logical_bytes,
         SizeMetric::AllocatedOnDisk => e.total_allocated_bytes,
@@ -918,7 +1722,7 @@ fn ext_bytes_for_metric(e: &mediastat_core::ExtensionInfo, metric: SizeMetric) -
 }
 
 pub(crate) fn sort_extensions(
-    exts: &mut [&mediastat_core::ExtensionInfo],
+    exts: &mut [&ExtensionInfo],
     metric: SizeMetric,
     col: ExtSortColumn,
     desc: bool,
@@ -943,7 +1747,7 @@ pub(crate) fn sort_extensions(
 }
 
 pub(crate) fn format_extensions_tsv(
-    exts: &[&mediastat_core::ExtensionInfo],
+    exts: &[&ExtensionInfo],
     total: u64,
     metric: SizeMetric,
     minor_count: u64,
@@ -957,11 +1761,7 @@ pub(crate) fn format_extensions_tsv(
         t("Ficheros", "Files"),
     ));
     for info in exts {
-        let name = if info.ext.is_empty() {
-            t("(sin ext)", "(no ext)").to_string()
-        } else {
-            format!(".{}", info.ext)
-        };
+        let name = ext_display_name(&info.ext);
         let bytes = ext_bytes_for_metric(info, metric);
         let pct = (bytes as f64 / denom) * 100.0;
         lines.push(format!(
@@ -1041,5 +1841,52 @@ mod tests {
         assert!(lines[1].starts_with(".pdf\t"));
         assert!(lines[1].contains("80.0%\t4"));
         assert!(lines[2].starts_with("(sin ext)\t") || lines[2].starts_with("(no ext)\t"));
+    }
+
+    #[test]
+    fn test_extension_multi_selection_ctrl_shift_invert_and_category() {
+        let data = [
+            make_ext(10, "dwg", 5_000, 5),
+            make_ext(11, "rvt", 4_000, 4),
+            make_ext(12, "pdf", 3_000, 3),
+            make_ext(13, "jpg", 2_000, 2),
+            make_ext(14, "", 1_000, 1),
+        ];
+        let visible_refs: Vec<&ExtensionInfo> = data.iter().collect();
+        let visible_ids: Vec<u16> = data.iter().map(|e| e.id).collect();
+        let mut sel = ExtensionSelectionState::default();
+
+        // Single click selects; clicking the same sole item again clears (WinDirStat toggle)
+        sel.handle_click(10, Modifiers::NONE, &visible_ids);
+        assert_eq!(sel.ids(), &[10]);
+        sel.handle_click(10, Modifiers::NONE, &visible_ids);
+        assert!(sel.is_empty());
+
+        // Ctrl+Click toggles multiple items
+        sel.handle_click(10, Modifiers::NONE, &visible_ids);
+        sel.handle_click(12, Modifiers::CTRL, &visible_ids);
+        assert_eq!(sel.ids(), &[10, 12]);
+
+        // Right-click on already-selected item preserves multi-selection
+        sel.ensure_for_context_menu(12);
+        assert_eq!(sel.ids(), &[10, 12]);
+
+        // Shift+Click selects contiguous range from anchor (12) to 14
+        sel.handle_click(14, Modifiers::SHIFT, &visible_ids);
+        assert_eq!(sel.ids(), &[12, 13, 14]);
+
+        // Invert flips visible items -> 10, 11
+        sel.invert(&visible_ids);
+        assert_eq!(sel.ids(), &[10, 11]);
+
+        // Category selection selects all CAD/BIM/3D items (dwg, rvt)
+        sel.clear();
+        sel.select_category(FileCategory::CadBim3d, &visible_refs);
+        assert_eq!(sel.ids(), &[10, 11]);
+
+        // Quick filter matches extensionless token and category names
+        assert!(ext_matches_quick_filter(&data[4], "<none>"));
+        assert!(ext_matches_quick_filter(&data[0], "cad"));
+        assert!(!ext_matches_quick_filter(&data[3], "cad"));
     }
 }

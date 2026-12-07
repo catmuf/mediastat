@@ -22,6 +22,7 @@ pub enum LargestSortColumn {
     Category,
     Attrs,
     Owner,
+    Created,
     Modified,
     FullPath,
 }
@@ -89,6 +90,7 @@ impl LargestFilesState {
                     .owner(a)
                     .to_ascii_lowercase()
                     .cmp(&tree.owner(b).to_ascii_lowercase()),
+                LargestSortColumn::Created => tree.effective_ctime(a).cmp(&tree.effective_ctime(b)),
                 LargestSortColumn::Modified => tree.mtimes[ia].cmp(&tree.mtimes[ib]),
                 LargestSortColumn::FullPath => tree.resolve_path(a).cmp(&tree.resolve_path(b)),
             };
@@ -201,6 +203,7 @@ impl LargestFilesState {
             .column(Column::initial(88.0).at_least(65.0)) // Category
             .column(Column::initial(60.0).at_least(46.0)) // Attrs
             .column(Column::initial(100.0).at_least(65.0).clip(true)) // Owner
+            .column(Column::initial(108.0).at_least(85.0)) // Created
             .column(Column::initial(108.0).at_least(85.0)) // Modified
             .column(Column::remainder().at_least(180.0).clip(true)) // Full path
             .header(26.0, |mut h| {
@@ -233,6 +236,7 @@ impl LargestFilesState {
                 hdr(&mut h, t("Tipo", "Type"), LargestSortColumn::Category);
                 hdr(&mut h, t("Atrib.", "Attrs"), LargestSortColumn::Attrs);
                 hdr(&mut h, t("Propietario", "Owner"), LargestSortColumn::Owner);
+                hdr(&mut h, t("Creado", "Created"), LargestSortColumn::Created);
                 hdr(&mut h, t("Modificado", "Modified"), LargestSortColumn::Modified);
                 hdr(&mut h, t("Ruta completa", "Full path"), LargestSortColumn::FullPath);
             })
@@ -298,6 +302,9 @@ impl LargestFilesState {
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(tree.owner(nid)).small());
+                    });
+                    row.col(|ui| {
+                        ui.label(format_timestamp_opts(tree.effective_ctime(nid), show_seconds));
                     });
                     row.col(|ui| {
                         ui.label(format_timestamp_opts(tree.mtimes[idx], show_seconds));

@@ -8,8 +8,9 @@ use ahash::AHashSet;
 use egui::{Color32, RichText, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{
-    format_bytes, format_count, format_timestamp_opts, is_light_rgb, t, AppSettings, ExtensionInfo,
-    FileCategory, NodeFlags, NodeId, ScanTree, SizeMetric, WinAttrs,
+    format_bytes, format_count, format_timestamp_opts, is_light_rgb, t, AppSettings,
+    DateFilterField, ExtensionInfo, FileCategory, NodeFlags, NodeId, ScanTree, SizeMetric,
+    WinAttrs,
 };
 use regex::RegexBuilder;
 
@@ -63,6 +64,7 @@ pub enum SearchSortColumn {
     AllocatedSize,
     PctTotal,
     Flags,
+    Created,
     Modified,
     Owner,
     Attributes,
@@ -101,6 +103,7 @@ pub struct SearchViewState {
     pub max_alloc_unit: SizeUnit,
 
     // Age & Owner
+    pub date_filter_field: DateFilterField,
     pub older_than_days: u32,
     pub newer_than_days: u32,
     pub owner_query: String,
@@ -162,6 +165,7 @@ impl Default for SearchViewState {
             min_alloc_unit: SizeUnit::Mb,
             max_alloc_val: 0.0,
             max_alloc_unit: SizeUnit::Mb,
+            date_filter_field: DateFilterField::Modified,
             older_than_days: 0,
             newer_than_days: 0,
             owner_query: String::new(),
@@ -225,22 +229,67 @@ impl SearchViewState {
         self.cached_all_selected = false;
     }
 
-    /// Jump directly to searching all files of a specific extension (from Extension List context menu).
-    pub fn search_for_extension(&mut self, ext: &str, tree: &ScanTree, settings: &mut AppSettings) {
+    /// Jump directly to searching all files of one or more extensions (from Extension List).
+    pub fn search_for_extensions(
+        &mut self,
+        exts: &[String],
+        tree: &ScanTree,
+        settings: &mut AppSettings,
+    ) {
+        if exts.is_empty() {
+            return;
+        }
         self.reset_filters();
-        self.include_exts_input = ext.trim_start_matches('.').to_ascii_lowercase();
+        merge_exts_into_csv(&mut self.include_exts_input, exts);
         self.execute_search(tree, settings);
     }
 
+    /// Jump directly to searching all files of a specific extension.
+    #[allow(dead_code)]
+    pub fn search_for_extension(&mut self, ext: &str, tree: &ScanTree, settings: &mut AppSettings) {
+        self.search_for_extensions(&[ext.to_string()], tree, settings);
+    }
+
     /// Narrow the CURRENT search (preserving age, size, folder scope, and attribute filters)
-    /// to a specific extension selected from the filtered Extensions tab.
-    pub fn narrow_to_extension(&mut self, ext: &str, tree: &ScanTree, settings: &mut AppSettings) {
-        let clean = ext.trim_start_matches('.').to_ascii_lowercase();
-        if clean.is_empty() {
+    /// to one or more extensions selected from the Extensions panel.
+    /// When `append` is true, merges into `include_exts_input` instead of replacing it.
+    pub fn narrow_to_extensions(
+        &mut self,
+        exts: &[String],
+        append: bool,
+        tree: &ScanTree,
+        settings: &mut AppSettings,
+    ) {
+        if exts.is_empty() {
             return;
         }
         self.include_files = true;
-        self.include_exts_input = clean;
+        if !append {
+            self.include_exts_input.clear();
+        }
+        merge_exts_into_csv(&mut self.include_exts_input, exts);
+        remove_exts_from_csv(&mut self.exclude_exts_input, exts);
+        self.execute_search(tree, settings);
+    }
+
+    /// Narrow the CURRENT search to a single extension.
+    #[allow(dead_code)]
+    pub fn narrow_to_extension(&mut self, ext: &str, tree: &ScanTree, settings: &mut AppSettings) {
+        self.narrow_to_extensions(&[ext.to_string()], false, tree, settings);
+    }
+
+    /// Exclude one or more extensions from the CURRENT search (preserving all other active filters).
+    pub fn exclude_extensions_in_search(
+        &mut self,
+        exts: &[String],
+        tree: &ScanTree,
+        settings: &mut AppSettings,
+    ) {
+        if exts.is_empty() {
+            return;
+        }
+        merge_exts_into_csv(&mut self.exclude_exts_input, exts);
+        remove_exts_from_csv(&mut self.include_exts_input, exts);
         self.execute_search(tree, settings);
     }
 
@@ -266,10 +315,26 @@ impl SearchViewState {
             parts.push(format!("\"{q}\""));
         }
         if self.older_than_days > 0 {
-            parts.push(format!("> {} d", self.older_than_days));
+            if self.date_filter_field == DateFilterField::Modified {
+                parts.push(format!("> {} d", self.older_than_days));
+            } else {
+                parts.push(format!(
+                    "{} > {} d",
+                    self.date_filter_field.short_label(),
+                    self.older_than_days
+                ));
+            }
         }
         if self.newer_than_days > 0 {
-            parts.push(format!("< {} d", self.newer_than_days));
+            if self.date_filter_field == DateFilterField::Modified {
+                parts.push(format!("< {} d", self.newer_than_days));
+            } else {
+                parts.push(format!(
+                    "{} < {} d",
+                    self.date_filter_field.short_label(),
+                    self.newer_than_days
+                ));
+            }
         }
         if self.min_logical_val > 0.0 {
             parts.push(format!("≥ {} {}", self.min_logical_val, self.min_logical_unit.label()));
@@ -524,23 +589,13 @@ impl SearchViewState {
                 }
             }
 
-            let mtime = if is_dir {
-                tree.dir_stats
-                    .get(&nid)
-                    .map(|d| d.max_mtime)
-                    .unwrap_or(tree.mtimes[idx])
-            } else {
-                tree.mtimes[idx]
-            };
-            if let Some(cut) = older_cut {
-                if mtime <= 0 || mtime > cut {
-                    continue;
-                }
-            }
-            if let Some(cut) = newer_cut {
-                if mtime <= 0 || mtime < cut {
-                    continue;
-                }
+            let mtime = tree.effective_mtime(nid);
+            let ctime = tree.effective_ctime(nid);
+            if !self
+                .date_filter_field
+                .matches_bounds(older_cut, newer_cut, mtime, ctime)
+            {
+                continue;
             }
 
             // Category & exclude-extension filters apply to files (dirs excluded when file-only filters are active)
@@ -688,7 +743,8 @@ impl SearchViewState {
                 }
                 SearchSortColumn::Flags => search_node_flags_rank(tree, a)
                     .cmp(&search_node_flags_rank(tree, b)),
-                SearchSortColumn::Modified => tree.mtimes[ia].cmp(&tree.mtimes[ib]),
+                SearchSortColumn::Created => tree.effective_ctime(a).cmp(&tree.effective_ctime(b)),
+                SearchSortColumn::Modified => tree.effective_mtime(a).cmp(&tree.effective_mtime(b)),
                 SearchSortColumn::Owner => tree.owner(a).cmp(tree.owner(b)),
                 SearchSortColumn::Attributes => tree.win_attrs[ia]
                     .bits()
@@ -1174,7 +1230,31 @@ impl SearchViewState {
 
                     // Row D: Age, Owner & Diagnostic / Attribute Flags
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(t("Más viejo >", "Older than >"));
+                        let prev_field = self.date_filter_field;
+                        egui::ComboBox::from_id_salt("search_date_field")
+                            .width(96.0)
+                            .selected_text(self.date_filter_field.short_label())
+                            .show_ui(ui, |ui| {
+                                for f in DateFilterField::ALL {
+                                    ui.selectable_value(&mut self.date_filter_field, f, f.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(t(
+                                "Fecha usada por los filtros 'Más viejo >' y 'Más nuevo <' (Modificado, Creado o Cualquiera).",
+                                "Date field evaluated by 'Older than >' and 'Newer than <' (Modified, Created, or Either).",
+                            ));
+                        if self.date_filter_field != prev_field
+                            && (self.older_than_days > 0 || self.newer_than_days > 0)
+                        {
+                            trigger_search = true;
+                        }
+                        let older_tip = t(
+                            "Antigüedad mínima en días respecto a hoy (0 d = desactivado). Ej.: 30 d muestra elementos de hace más de 30 días.",
+                            "Minimum age in days relative to today (0 d = disabled). E.g. 30 d matches items older than 30 days.",
+                        );
+                        ui.label(t("Más viejo >", "Older than >"))
+                            .on_hover_text(older_tip);
                         if ui
                             .add(
                                 egui::DragValue::new(&mut self.older_than_days)
@@ -1182,12 +1262,18 @@ impl SearchViewState {
                                     .range(0..=20_000)
                                     .suffix(" d"),
                             )
+                            .on_hover_text(older_tip)
                             .lost_focus()
                             && enter_pressed
                         {
                             trigger_search = true;
                         }
-                        ui.label(t("Más nuevo <", "Newer than <"));
+                        let newer_tip = t(
+                            "Antigüedad máxima en días respecto a hoy (0 d = desactivado). Ej.: 2 d muestra elementos de los últimos 2 días.",
+                            "Maximum age in days relative to today (0 d = disabled). E.g. 2 d matches items from the last 2 days.",
+                        );
+                        ui.label(t("Más nuevo <", "Newer than <"))
+                            .on_hover_text(newer_tip);
                         if ui
                             .add(
                                 egui::DragValue::new(&mut self.newer_than_days)
@@ -1195,6 +1281,7 @@ impl SearchViewState {
                                     .range(0..=20_000)
                                     .suffix(" d"),
                             )
+                            .on_hover_text(newer_tip)
                             .lost_focus()
                             && enter_pressed
                         {
@@ -1289,7 +1376,7 @@ impl SearchViewState {
         });
         ui.separator();
 
-        // 4. 10-Column Sortable Results Table + Horizontal Scroll & Multi-Select Checkbox Column
+        // 4. 11-Column Sortable Results Table + Horizontal Scroll & Multi-Select Checkbox Column
         let total_rows = self.results.len();
         let sel_rev = selection.revision();
         let all_results_selected =
@@ -1325,7 +1412,8 @@ impl SearchViewState {
             .column(Column::initial(82.0).at_least(60.0))
             .column(Column::initial(58.0).at_least(44.0))
             .column(Column::initial(120.0).at_least(78.0).clip(true))
-            .column(Column::initial(108.0).at_least(84.0))
+            .column(Column::initial(108.0).at_least(84.0)) // Created
+            .column(Column::initial(108.0).at_least(84.0)) // Modified
             .column(Column::initial(95.0).at_least(60.0).clip(true))
             .column(Column::initial(52.0).at_least(38.0))
             .column(Column::remainder().at_least(180.0).clip(true))
@@ -1357,6 +1445,7 @@ impl SearchViewState {
                 hdr(&mut h, t("En Disco", "On Disk"), SearchSortColumn::AllocatedSize);
                 hdr(&mut h, "%", SearchSortColumn::PctTotal);
                 hdr(&mut h, t("Etiquetas", "Flags"), SearchSortColumn::Flags);
+                hdr(&mut h, t("Creado", "Created"), SearchSortColumn::Created);
                 hdr(&mut h, t("Modificado", "Modified"), SearchSortColumn::Modified);
                 hdr(&mut h, t("Propietario", "Owner"), SearchSortColumn::Owner);
                 hdr(&mut h, t("Atrib.", "Attrs"), SearchSortColumn::Attributes);
@@ -1484,12 +1573,23 @@ impl SearchViewState {
                         }
                     });
 
-                    // 6: Modified
+                    // 6: Created
                     row.col(|ui| {
-                        ui.label(format_timestamp_opts(tree.mtimes[idx], show_seconds));
+                        ui.label(format_timestamp_opts(
+                            tree.effective_ctime(nid),
+                            show_seconds,
+                        ));
                     });
 
-                    // 7: Owner
+                    // 7: Modified
+                    row.col(|ui| {
+                        ui.label(format_timestamp_opts(
+                            tree.effective_mtime(nid),
+                            show_seconds,
+                        ));
+                    });
+
+                    // 8: Owner
                     row.col(|ui| {
                         let o = tree.owner(nid);
                         if o.is_empty() {
@@ -1650,17 +1750,48 @@ fn parse_ext_set(raw: &str) -> AHashSet<String> {
         .collect()
 }
 
-fn toggle_ext_in_csv(csv: &mut String, ext: &str) {
-    let ext_low = if ext.is_empty() {
+pub(crate) fn format_ext_token(ext: &str) -> String {
+    let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
         NO_EXT_TOKEN.to_string()
     } else {
-        ext.trim_start_matches('.').to_ascii_lowercase()
-    };
-    let mut parts: Vec<String> = csv
-        .split([',', ';', ' '])
+        clean
+    }
+}
+
+fn parse_csv_tokens(csv: &str) -> Vec<String> {
+    csv.split([',', ';', ' ', '\t'])
         .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
         .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn merge_exts_into_csv(csv: &mut String, exts: &[String]) {
+    let mut parts = parse_csv_tokens(csv);
+    for ext in exts {
+        let tok = format_ext_token(ext);
+        if !parts.iter().any(|p| p == &tok) {
+            parts.push(tok);
+        }
+    }
+    *csv = parts.join(", ");
+}
+
+fn remove_exts_from_csv(csv: &mut String, exts: &[String]) {
+    if csv.trim().is_empty() {
+        return;
+    }
+    let to_remove: AHashSet<String> = exts.iter().map(|e| format_ext_token(e)).collect();
+    let parts: Vec<String> = parse_csv_tokens(csv)
+        .into_iter()
+        .filter(|p| !to_remove.contains(p))
         .collect();
+    *csv = parts.join(", ");
+}
+
+fn toggle_ext_in_csv(csv: &mut String, ext: &str) {
+    let ext_low = format_ext_token(ext);
+    let mut parts = parse_csv_tokens(csv);
     if let Some(pos) = parts.iter().position(|e| e == &ext_low) {
         parts.remove(pos);
     } else {
@@ -1983,5 +2114,150 @@ mod tests {
         assert_eq!(s.matched_extensions.len(), 1);
         assert_eq!(s.matched_extensions[0].ext, "");
         assert_eq!(s.picker_extensions.len(), 41);
+    }
+
+    #[test]
+    fn test_search_creation_date_filter_and_sort() {
+        let now = chrono::Utc::now().timestamp();
+        let mut tree = ScanTree::new();
+        let root = tree.add_root_target(Path::new(r"D:\Dates"));
+
+        // File A: created 1 day ago, modified 20 days ago (e.g., copied/restored archive)
+        let a = tree.add_child_full_with_ctime(
+            root,
+            "copied_old.zip",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            10_000,
+            12_288,
+            0x5001,
+            now - 20 * 86_400,
+            now - 86_400,
+        );
+        // File B: created 40 days ago, modified 1 day ago (long-lived doc edited recently)
+        let b = tree.add_child_full_with_ctime(
+            root,
+            "edited_doc.docx",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            20_000,
+            20_480,
+            0x5002,
+            now - 86_400,
+            now - 40 * 86_400,
+        );
+        // File C: created 30 days ago, modified 30 days ago
+        let c = tree.add_child_full_with_ctime(
+            root,
+            "ancient.bak",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            30_000,
+            32_768,
+            0x5003,
+            now - 30 * 86_400,
+            now - 30 * 86_400,
+        );
+        tree.recompute_aggregates();
+
+        let mut settings = AppSettings::default();
+
+        // 1. Modified < 3 days -> only B
+        let mut s = SearchViewState {
+            date_filter_field: DateFilterField::Modified,
+            newer_than_days: 3,
+            ..Default::default()
+        };
+        s.execute_search(&tree, &mut settings);
+        assert_eq!(s.results, vec![b]);
+
+        // 2. Created < 3 days -> only A
+        s.date_filter_field = DateFilterField::Created;
+        s.execute_search(&tree, &mut settings);
+        assert_eq!(s.results, vec![a]);
+
+        // 3. Either < 3 days -> both A and B (sorted descending by logical size: B then A)
+        s.date_filter_field = DateFilterField::Either;
+        s.execute_search(&tree, &mut settings);
+        assert_eq!(s.results, vec![b, a]);
+
+        // 4. Sort all files by Created descending -> A (1d), C (30d), B (40d)
+        s.newer_than_days = 0;
+        s.sort_col = SearchSortColumn::Created;
+        s.sort_desc = true;
+        s.execute_search(&tree, &mut settings);
+        assert_eq!(s.results, vec![a, c, b]);
+    }
+
+    #[test]
+    fn test_search_multi_extension_include_append_exclude_and_none() {
+        let mut tree = ScanTree::new();
+        let root = tree.add_root_target(Path::new(r"D:\Exts"));
+        let f_pdf = tree.add_child_full(
+            root,
+            "a.pdf",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            100,
+            100,
+            1,
+            1_700_000_000,
+        );
+        let f_dwg = tree.add_child_full(
+            root,
+            "b.dwg",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            200,
+            200,
+            2,
+            1_700_000_000,
+        );
+        let f_bak = tree.add_child_full(
+            root,
+            "c.bak",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            300,
+            300,
+            3,
+            1_700_000_000,
+        );
+        let f_none = tree.add_child_full(
+            root,
+            "LICENSE",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            400,
+            400,
+            4,
+            1_700_000_000,
+        );
+        tree.recompute_aggregates();
+
+        let mut settings = AppSettings::default();
+        let mut s = SearchViewState::default();
+
+        // 1. Fresh search for multiple extensions including extensionless ("")
+        s.search_for_extensions(&["pdf".into(), "".into()], &tree, &mut settings);
+        assert_eq!(s.include_exts_input, "pdf, <none>");
+        assert_eq!(s.results, vec![f_none, f_pdf]);
+
+        // 2. Append another extension while preserving existing include_exts_input
+        s.narrow_to_extensions(&["dwg".into()], true, &tree, &mut settings);
+        assert_eq!(s.include_exts_input, "pdf, <none>, dwg");
+        assert_eq!(s.results, vec![f_none, f_dwg, f_pdf]);
+
+        // 3. Exclude an already-included extension -> moves it to exclude & removes contradiction from include
+        s.exclude_extensions_in_search(&["pdf".into()], &tree, &mut settings);
+        assert_eq!(s.exclude_exts_input, "pdf");
+        assert_eq!(s.include_exts_input, "<none>, dwg");
+        assert_eq!(s.results, vec![f_none, f_dwg]);
+
+        // 4. Replace narrow_to_extensions with bak + pdf -> clears pdf from exclude_exts_input
+        s.narrow_to_extensions(&["bak".into(), "pdf".into()], false, &tree, &mut settings);
+        assert_eq!(s.include_exts_input, "bak, pdf");
+        assert_eq!(s.exclude_exts_input, "");
+        assert_eq!(s.results, vec![f_bak, f_pdf]);
     }
 }

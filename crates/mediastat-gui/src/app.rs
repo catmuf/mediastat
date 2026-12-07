@@ -236,7 +236,7 @@ impl MediaStatApp {
         self.tree_view.reset_for_new_tree(&self.tree, self.tree_gen);
         self.largest_files.invalidate();
         self.search_view.clear_for_new_tree();
-        self.right_panel.highlighted_ext_id = None;
+        self.right_panel.clear_for_new_tree();
         self.right_panel.force_global_extensions = false;
         self.thumb_loader.clear();
         self.recycle_bin_stats = query_recycle_bin();
@@ -3082,7 +3082,7 @@ impl MediaStatApp {
                     &self.tree,
                     self.treemap.root_node,
                     &mut self.selection,
-                    self.right_panel.highlighted_ext_id,
+                    self.right_panel.highlighted_ext_ids(),
                     &self.settings,
                     self.read_only_locked,
                 ) {
@@ -3095,7 +3095,7 @@ impl MediaStatApp {
                     &self.tree,
                     self.treemap.root_node,
                     &mut self.selection,
-                    self.right_panel.highlighted_ext_id,
+                    self.right_panel.highlighted_ext_ids(),
                     &self.settings,
                     self.read_only_locked,
                 ) {
@@ -3315,11 +3315,11 @@ impl MediaStatApp {
             }
         }
 
-        // Extension highlight from WinDirStat Extension List
-        if let Some(hl_ext) = self.right_panel.highlighted_ext_id {
+        // Multi-extension highlight from Extensions panel
+        if let Some(hl_exts) = self.right_panel.highlighted_ext_ids() {
             let painter = ui.painter();
             for leaf in &self.treemap.leaves {
-                if leaf.ext_id == hl_ext {
+                if hl_exts.contains(&leaf.ext_id) {
                     let r = egui::Rect::from_min_max(
                         rect.min + egui::vec2(leaf.x0, leaf.y0),
                         rect.min + egui::vec2(leaf.x1, leaf.y1),
@@ -4481,6 +4481,7 @@ impl MediaStatApp {
                     total_allocated_bytes: self.search_view.total_allocated_bytes,
                     total_files: self.search_view.total_files_matched,
                     filter_summary: self.search_view.active_filter_summary(&self.tree),
+                    has_include_exts: !self.search_view.include_exts_input.trim().is_empty(),
                 })
             } else {
                 None
@@ -4499,29 +4500,120 @@ impl MediaStatApp {
         self.settings.float_extensions_panel = float_ext;
         if let Some(act) = act {
             match act {
-                RightPanelAction::SearchExtension(ext) => {
+                RightPanelAction::SearchExtensions(exts) => {
                     self.main_tab = MainTab::Search;
                     self.search_view
-                        .search_for_extension(&ext, &self.tree, &mut self.settings);
+                        .search_for_extensions(&exts, &self.tree, &mut self.settings);
                     self.right_panel.active_tab = RightTab::Extensions;
                     self.right_panel.force_global_extensions = false;
                 }
-                RightPanelAction::FilterSearchByExtension(ext) => {
+                RightPanelAction::FilterSearchIncludeExtensions { exts, append } => {
                     self.main_tab = MainTab::Search;
-                    self.search_view
-                        .narrow_to_extension(&ext, &self.tree, &mut self.settings);
+                    self.search_view.narrow_to_extensions(
+                        &exts,
+                        append,
+                        &self.tree,
+                        &mut self.settings,
+                    );
                     self.right_panel.active_tab = RightTab::Extensions;
                     self.right_panel.force_global_extensions = false;
                 }
-                RightPanelAction::CopyExtensionsTsv(tsv) => {
-                    ctx.copy_text(tsv);
+                RightPanelAction::FilterSearchExcludeExtensions(exts) => {
+                    self.main_tab = MainTab::Search;
+                    self.search_view.exclude_extensions_in_search(
+                        &exts,
+                        &self.tree,
+                        &mut self.settings,
+                    );
+                    self.right_panel.active_tab = RightTab::Extensions;
+                    self.right_panel.force_global_extensions = false;
+                }
+                RightPanelAction::ExportExtensionFiles {
+                    ext_ids,
+                    use_search_scope,
+                } => {
+                    let id_set: ahash::AHashSet<u16> = ext_ids.into_iter().collect();
+                    let nodes: Vec<NodeId> = if use_search_scope {
+                        self.search_view
+                            .results
+                            .iter()
+                            .copied()
+                            .filter(|&nid| {
+                                let idx = nid.index();
+                                idx < self.tree.len()
+                                    && !self.tree.is_deleted(nid)
+                                    && !self.tree.is_dir(nid)
+                                    && id_set.contains(&self.tree.ext_ids[idx])
+                            })
+                            .collect()
+                    } else {
+                        (1..self.tree.len())
+                            .map(|i| NodeId(i as u32))
+                            .filter(|&nid| {
+                                let idx = nid.index();
+                                !self.tree.is_deleted(nid)
+                                    && !self.tree.is_dir(nid)
+                                    && id_set.contains(&self.tree.ext_ids[idx])
+                            })
+                            .collect()
+                    };
+                    if nodes.is_empty() {
+                        self.set_toast(
+                            t(
+                                "No hay ficheros coincidentes para exportar.",
+                                "No matching files to export.",
+                            ),
+                            true,
+                        );
+                    } else {
+                        self.export_custom_nodes = Some(nodes);
+                        self.export_open = true;
+                    }
+                }
+                RightPanelAction::ExcludeExtensionsInPreScan(exts) => {
+                    let target_str = &mut self.settings.filter_config.exclude_files;
+                    let mut added = 0usize;
+                    for ext in exts {
+                        let clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        let pat = format!("*.{clean}");
+                        if !target_str.lines().any(|l| l.trim().eq_ignore_ascii_case(&pat)) {
+                            if !target_str.is_empty() && !target_str.ends_with('\n') {
+                                target_str.push('\n');
+                            }
+                            target_str.push_str(&pat);
+                            added += 1;
+                        }
+                    }
+                    let _ = self.settings.save();
                     self.set_toast(
-                        t(
-                            "Tabla de extensiones copiada (TSV para Excel)",
-                            "Extensions table copied (TSV for Excel)",
+                        format!(
+                            "{}: +{added} {}",
+                            t(
+                                "Filtro pre-escaneo actualizado",
+                                "Pre-scan filter updated"
+                            ),
+                            t("patrones (*.ext)", "patterns (*.ext)")
                         ),
                         false,
                     );
+                }
+                RightPanelAction::CopyExtensionsText { text, is_tsv } => {
+                    ctx.copy_text(text);
+                    let msg = if is_tsv {
+                        t(
+                            "Tabla de extensiones copiada (TSV para Excel)",
+                            "Extensions table copied (TSV for Excel)",
+                        )
+                    } else {
+                        t(
+                            "Lista de extensiones copiada al portapapeles",
+                            "Extension list copied to clipboard",
+                        )
+                    };
+                    self.set_toast(msg, false);
                 }
                 RightPanelAction::Node(na) => {
                     self.handle_node_action(na, ctx);

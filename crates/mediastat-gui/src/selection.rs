@@ -463,13 +463,14 @@ pub fn format_tsv_summary_for_clipboard(
 ) -> String {
     let mut lines = Vec::with_capacity(nodes.len() + 1);
     lines.push(format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         t("Nombre", "Name"),
         t("Tipo", "Type"),
         t("Tipo/Ext", "Type/Ext"),
         t("Lógico", "Logical"),
         t("En Disco", "On Disk"),
         t("Categoría", "Category"),
+        t("Creado", "Created"),
         t("Modificado", "Modified"),
         t("Ruta completa", "Full Path"),
     ));
@@ -499,17 +500,19 @@ pub fn format_tsv_summary_for_clipboard(
         } else {
             FileCategory::from_extension(tree.ext(nid)).short_label()
         };
-        let ts = format_timestamp_opts(tree.mtimes[idx], show_seconds);
+        let cts = format_timestamp_opts(tree.effective_ctime(nid), show_seconds);
+        let ts = format_timestamp_opts(tree.effective_mtime(nid), show_seconds);
         let path = tree.resolve_path(nid);
         let path_lossy = path.to_string_lossy();
         lines.push(format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             sanitize_tsv_cell(tree.name(nid)),
             kind,
             type_ext,
             format_bytes(tree.logical_sizes[idx]),
             format_bytes(tree.allocated_sizes[idx]),
             category,
+            cts,
             ts,
             sanitize_tsv_cell(&path_lossy)
         ));
@@ -1147,26 +1150,26 @@ mod tests {
         );
         let tsv_lines: Vec<&str> = tsv.lines().collect();
         assert_eq!(tsv_lines.len(), 5); // header + 4 rows
-        assert_eq!(tsv_lines[0].split('\t').count(), 8);
+        assert_eq!(tsv_lines[0].split('\t').count(), 9);
         assert!(tsv_lines[0].contains("Tipo/Ext") || tsv_lines[0].contains("Type/Ext"));
 
         let folder_cols: Vec<&str> = tsv_lines[1].split('\t').collect();
-        assert_eq!(folder_cols.len(), 8);
+        assert_eq!(folder_cols.len(), 9);
         assert_eq!(folder_cols[0], "Media");
         assert!(folder_cols[2] == "Carpeta" || folder_cols[2] == "Folder");
 
         let bmp_cols: Vec<&str> = tsv_lines[2].split('\t').collect();
-        assert_eq!(bmp_cols.len(), 8);
+        assert_eq!(bmp_cols.len(), 9);
         assert_eq!(bmp_cols[0], "a.bmp");
         assert_eq!(bmp_cols[2], ".bmp");
 
         let png_cols: Vec<&str> = tsv_lines[3].split('\t').collect();
-        assert_eq!(png_cols.len(), 8);
+        assert_eq!(png_cols.len(), 9);
         assert_eq!(png_cols[0], "b.png");
         assert_eq!(png_cols[2], ".png");
 
         let no_ext_cols: Vec<&str> = tsv_lines[4].split('\t').collect();
-        assert_eq!(no_ext_cols.len(), 8);
+        assert_eq!(no_ext_cols.len(), 9);
         assert_eq!(no_ext_cols[0], "README");
         assert!(no_ext_cols[2] == "(sin ext)" || no_ext_cols[2] == "(no ext)");
     }

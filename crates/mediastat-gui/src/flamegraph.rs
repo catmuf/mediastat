@@ -1,6 +1,7 @@
 //! Interactive Hierarchical Flame Graph Visualization (theme-aware root bar,
 //! ancestor-chain highlighting, clipped inline size labels, `<Others>` grouping, and context menu).
 
+use ahash::AHashSet;
 use egui::{Color32, Pos2, Rect, RichText, Stroke, Ui};
 use mediastat_core::{
     apply_saturation, blend_rgb, format_bytes, format_count, free_space_color, is_light_rgb, t,
@@ -35,7 +36,7 @@ pub fn show_flame_graph(
     tree: &ScanTree,
     root_node: NodeId,
     selection: &mut SelectionState,
-    highlighted_ext_id: Option<u16>,
+    highlighted_ext_ids: Option<&AHashSet<u16>>,
     settings: &AppSettings,
     read_only_locked: bool,
 ) -> Option<VizAction> {
@@ -140,11 +141,11 @@ pub fn show_flame_graph(
             bar.item,
             SunburstItem::Tile(SpecialTile::Normal(id)) if ancestor_chain.contains(&id)
         );
-        let is_ext_hl = highlighted_ext_id.is_some_and(|hl_id| {
+        let is_ext_hl = highlighted_ext_ids.is_some_and(|hl_ids| {
             matches!(
                 bar.item,
                 SunburstItem::Tile(SpecialTile::Normal(id))
-                    if !bar.is_root_bar && !tree.is_dir(id) && tree.ext_ids[id.index()] == hl_id
+                    if !bar.is_root_bar && !tree.is_dir(id) && hl_ids.contains(&tree.ext_ids[id.index()])
             )
         });
 
