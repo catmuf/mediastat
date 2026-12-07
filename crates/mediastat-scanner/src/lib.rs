@@ -1,5 +1,6 @@
 pub mod drives;
 pub mod duplicates;
+pub mod media_probe;
 pub mod ntfs_mft;
 pub mod permissions;
 pub mod pipeline;
@@ -11,6 +12,7 @@ pub use drives::{
     query_volume_space, resolve_to_unc_path, whole_volume_drive_letter, DriveInfo, DriveMediaType,
 };
 pub use duplicates::{compute_file_hashes, FileHashes};
+pub use media_probe::probe_media_file;
 pub use permissions::{resolve_owner_single, resolve_owners_for_nodes, scan_permissions_for_scope};
 pub use pipeline::{rescan_directory_node, run_scan_pipeline, ScanPhase, ScanProgress};
 pub use watcher::{FileWatcher, WatchAction, WatchEvent};

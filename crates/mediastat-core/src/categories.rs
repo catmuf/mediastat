@@ -131,14 +131,14 @@ impl FileCategory {
             Self::Audio => "🎵",
             Self::Document => "📄",
             Self::CadBim3d => "📐",
-            Self::GisMapping => "🗺",
+            Self::GisMapping => "🌐",
             Self::EngineeringSim => "📊",
             Self::DesignFonts => "🎨",
             Self::ArchiveDisk => "📦",
             Self::DiskImagesVm => "💿",
             Self::ExecutableCode => "⚙",
             Self::DatabaseMail => "🗄",
-            Self::TempBackup => "🧹",
+            Self::TempBackup => "♻",
             Self::Other => "📁",
         }
     }
