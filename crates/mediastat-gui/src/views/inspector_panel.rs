@@ -2,15 +2,17 @@ use ahash::AHashSet;
 use egui::{Modifiers, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{
-    format_bytes, format_count, format_timestamp_opts, is_previewable_image_ext, t, AppSettings,
-    ExtensionInfo, FileCategory, NodeFlags, NodeId, ScanTree, SizeMetric, TreemapOptions,
+    format_aspect_ratio, format_bitrate_kbps, format_bytes, format_count, format_duration,
+    format_fps, format_megapixels, format_resolution, format_timestamp_opts,
+    is_previewable_image_ext, media_kind_for_extension, t, AppSettings, ExtensionInfo,
+    FileCategory, MediaKind, NodeFlags, NodeId, ScanTree, SizeMetric, TreemapOptions,
 };
 use mediastat_scanner::{resolve_owner_single, resolve_to_unc_path};
 
 use crate::selection::{show_node_actions_menu, NodeAction, SelectionState};
 use crate::shell_actions::{
     open_terminal_at, open_with_default_app, reveal_in_explorer, show_windows_properties,
-    AsyncHashState, ThumbnailLoader,
+    AsyncHashState, MediaProbeManager, ThumbnailLoader,
 };
 use crate::theme::UiPalette;
 use crate::treemap::{draw_mini_cushion_rect, extension_display_color};
@@ -217,11 +219,9 @@ impl ExtensionSelectionState {
 pub struct RightPanelState {
     pub active_tab: RightTab,
     pub ext_selection: ExtensionSelectionState,
-    pub ext_filter_query: String,
     pub ext_sort_col: ExtSortColumn,
     pub ext_sort_desc: bool,
     pub expanded_categories: AHashSet<FileCategory>,
-    pub cat_filter_query: String,
     pub cat_sort_col: ExtSortColumn,
     pub cat_sort_desc: bool,
     cat_anchor: Option<FileCategory>,
@@ -236,11 +236,9 @@ impl Default for RightPanelState {
         Self {
             active_tab: RightTab::Extensions,
             ext_selection: ExtensionSelectionState::default(),
-            ext_filter_query: String::new(),
             ext_sort_col: ExtSortColumn::Size,
             ext_sort_desc: true,
             expanded_categories: AHashSet::new(),
-            cat_filter_query: String::new(),
             cat_sort_col: ExtSortColumn::Size,
             cat_sort_desc: true,
             cat_anchor: None,
@@ -262,11 +260,9 @@ impl RightPanelState {
         }
     }
 
-    /// Clear transient extension/category selection and filter state when a new scan or snapshot is loaded.
+    /// Clear transient extension/category selection state when a new scan or snapshot is loaded.
     pub fn clear_for_new_tree(&mut self) {
         self.ext_selection.clear();
-        self.ext_filter_query.clear();
-        self.cat_filter_query.clear();
         self.expanded_categories.clear();
         self.cat_anchor = None;
     }
@@ -279,6 +275,7 @@ impl RightPanelState {
         tree: &ScanTree,
         selection: &mut SelectionState,
         thumb_loader: &mut ThumbnailLoader,
+        media_probe: &mut MediaProbeManager,
         settings: &AppSettings,
         read_only_locked: bool,
         float_ext: &mut bool,
@@ -358,6 +355,7 @@ impl RightPanelState {
                     tree,
                     selection,
                     thumb_loader,
+                    media_probe,
                     settings,
                     read_only_locked,
                 )
@@ -398,26 +396,13 @@ impl RightPanelState {
                 )
             };
 
-        let filter_q = self
-            .ext_filter_query
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase();
-        let mut exts: Vec<&ExtensionInfo> = if filter_q.is_empty() {
-            scope_pool.clone()
-        } else {
-            scope_pool
-                .iter()
-                .copied()
-                .filter(|e| ext_matches_quick_filter(e, &filter_q))
-                .collect()
-        };
+        let mut exts: Vec<&ExtensionInfo> = scope_pool.clone();
 
         sort_extensions(&mut exts, metric, self.ext_sort_col, self.ext_sort_desc);
 
         let mut minor_count = 0u64;
         let mut minor_bytes = 0u64;
-        if group_minor && filter_q.is_empty() {
+        if group_minor {
             let threshold = total / 1000; // <0.1%
             exts.retain(|e| {
                 let b = ext_bytes_for_metric(e, metric);
@@ -531,35 +516,6 @@ impl RightPanelState {
                     }
                 });
             ui.add_space(4.0);
-        }
-
-        // Quick inline filter bar (essential for scans with hundreds of extensions)
-        if !scope_pool.is_empty() {
-            ui.horizontal(|ui| {
-                let clear_w = if self.ext_filter_query.is_empty() {
-                    0.0
-                } else {
-                    24.0
-                };
-                let avail = (ui.available_width() - clear_w - 6.0).max(90.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.ext_filter_query)
-                        .hint_text(t(
-                            "🔎 Filtrar ext. o categoría...",
-                            "🔎 Filter ext. or category...",
-                        ))
-                        .desired_width(avail),
-                );
-                if !self.ext_filter_query.is_empty()
-                    && ui
-                        .small_button("✕")
-                        .on_hover_text(t("Limpiar filtro rápido", "Clear quick filter"))
-                        .clicked()
-                {
-                    self.ext_filter_query.clear();
-                }
-            });
-            ui.add_space(3.0);
         }
 
         // Combined selection summary bar + instant batch actions
@@ -685,12 +641,7 @@ impl RightPanelState {
         if total_rows == 0 {
             ui.vertical_centered(|ui| {
                 ui.add_space(28.0);
-                let msg = if !filter_q.is_empty() {
-                    t(
-                        "No hay extensiones que coincidan con el filtro rápido.",
-                        "No extensions match the quick filter.",
-                    )
-                } else if using_search_scope {
+                let msg = if using_search_scope {
                     t(
                         "No hay ficheros que coincidan con los filtros de búsqueda actuales.",
                         "No files match the current search filters.",
@@ -721,16 +672,17 @@ impl RightPanelState {
             .auto_shrink([false, false])
             .show(ui, |ui| {
         TableBuilder::new(ui)
+            .id_salt("ext_table_v3")
             .striped(true)
             .resizable(true)
             .min_scrolled_height(0.0)
             .auto_shrink([false, false])
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(24.0)) // Multi-select checkbox
-            .column(Column::initial(98.0).at_least(70.0))
-            .column(Column::initial(80.0).at_least(62.0))
-            .column(Column::initial(52.0).at_least(42.0))
-            .column(Column::remainder().at_least(60.0))
+            .column(Column::exact(22.0)) // Multi-select checkbox
+            .column(Column::initial(112.0).at_least(84.0).clip(true)) // Ext
+            .column(Column::initial(78.0).at_least(64.0)) // Size
+            .column(Column::initial(48.0).at_least(40.0)) // %
+            .column(Column::remainder().at_least(62.0)) // Files
             .header(24.0, |mut h| {
                 h.col(|ui| {
                     let mut all_chk = all_visible_selected;
@@ -1025,17 +977,12 @@ impl RightPanelState {
                 )
             };
 
-        let filter_q = self
-            .cat_filter_query
-            .trim()
-            .trim_start_matches('.')
-            .to_ascii_lowercase();
         let groups = build_category_groups(
             &scope_pool,
             metric,
             self.cat_sort_col,
             self.cat_sort_desc,
-            &filter_q,
+            "",
         );
 
         let selected_entries: Vec<&ExtensionInfo> = self
@@ -1149,57 +1096,6 @@ impl RightPanelState {
                     }
                 });
             ui.add_space(4.0);
-        }
-
-        // Quick inline filter + Expand All / Collapse All toolbar
-        if !scope_pool.is_empty() {
-            ui.horizontal(|ui| {
-                let extra_w = if self.cat_filter_query.is_empty() {
-                    48.0
-                } else {
-                    72.0
-                };
-                let avail = (ui.available_width() - extra_w - 8.0).max(80.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.cat_filter_query)
-                        .hint_text(t(
-                            "🔎 Filtrar categoría o ext...",
-                            "🔎 Filter category or ext...",
-                        ))
-                        .desired_width(avail),
-                );
-                if !self.cat_filter_query.is_empty()
-                    && ui
-                        .small_button("✕")
-                        .on_hover_text(t("Limpiar filtro rápido", "Clear quick filter"))
-                        .clicked()
-                {
-                    self.cat_filter_query.clear();
-                }
-                if ui
-                    .small_button("⊞")
-                    .on_hover_text(t(
-                        "Expandir todas las categorías",
-                        "Expand all categories",
-                    ))
-                    .clicked()
-                {
-                    for g in &groups {
-                        self.expanded_categories.insert(g.category);
-                    }
-                }
-                if ui
-                    .small_button("⊟")
-                    .on_hover_text(t(
-                        "Contraer todas las categorías",
-                        "Collapse all categories",
-                    ))
-                    .clicked()
-                {
-                    self.expanded_categories.clear();
-                }
-            });
-            ui.add_space(3.0);
         }
 
         // Combined selection summary bar (shared with Extensions tab)
@@ -1340,12 +1236,7 @@ impl RightPanelState {
         if groups.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(28.0);
-                let msg = if !filter_q.is_empty() {
-                    t(
-                        "No hay categorías ni extensiones que coincidan con el filtro rápido.",
-                        "No categories or extensions match the quick filter.",
-                    )
-                } else if using_search_scope {
+                let msg = if using_search_scope {
                     t(
                         "No hay ficheros que coincidan con los filtros de búsqueda actuales.",
                         "No files match the current search filters.",
@@ -1359,7 +1250,6 @@ impl RightPanelState {
         }
 
         // Flatten visible rows (Category headers + expanded child extensions)
-        let auto_expand = !filter_q.is_empty();
         let mut flat_rows: Vec<CategoryTableRow<'_>> = Vec::with_capacity(groups.len() * 4);
         let mut all_visible_ext_ids: Vec<u16> = Vec::new();
         let mut all_visible_ext_refs: Vec<&ExtensionInfo> = Vec::new();
@@ -1369,7 +1259,7 @@ impl RightPanelState {
                 all_visible_ext_ids.push(e.id);
                 all_visible_ext_refs.push(e);
             }
-            if auto_expand || self.expanded_categories.contains(&g.category) {
+            if self.expanded_categories.contains(&g.category) {
                 for &e in &g.exts {
                     flat_rows.push(CategoryTableRow::Extension(gi, e));
                 }
@@ -1407,16 +1297,17 @@ impl RightPanelState {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 TableBuilder::new(ui)
+                    .id_salt("cat_table_v3")
                     .striped(true)
                     .resizable(true)
                     .min_scrolled_height(0.0)
                     .auto_shrink([false, false])
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::exact(24.0)) // Tri-state / child checkbox
-                    .column(Column::initial(126.0).at_least(86.0).clip(true))
-                    .column(Column::initial(76.0).at_least(58.0))
-                    .column(Column::initial(48.0).at_least(40.0))
-                    .column(Column::remainder().at_least(56.0))
+                    .column(Column::exact(22.0)) // Tri-state / child checkbox
+                    .column(Column::initial(168.0).at_least(145.0).clip(true)) // Category / Ext
+                    .column(Column::initial(78.0).at_least(64.0)) // Size
+                    .column(Column::initial(48.0).at_least(40.0)) // %
+                    .column(Column::remainder().at_least(62.0)) // Files
                     .header(24.0, |mut h| {
                         h.col(|ui| {
                             let mut all_chk = all_visible_selected;
@@ -1481,8 +1372,7 @@ impl RightPanelState {
                                     let chk_state = category_check_state(g, &self.ext_selection);
                                     let is_checked = chk_state == CategoryCheckState::Checked;
                                     let is_partial = chk_state == CategoryCheckState::Partial;
-                                    let is_expanded = auto_expand
-                                        || self.expanded_categories.contains(&cat);
+                                    let is_expanded = self.expanded_categories.contains(&cat);
                                     row.set_selected(is_checked);
 
                                     // Compute right-click targets for this category row
@@ -1514,25 +1404,36 @@ impl RightPanelState {
                                         }
                                     });
 
-                                    // Col 1: Expand arrow + accent swatch + Category label + (ext count)
+                                    // Col 1: Fixed-width expand arrow + accent swatch + fixed-width icon + Category label
                                     row.col(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
                                         let arrow = if is_expanded { "▾" } else { "▸" };
-                                        if ui.small_button(arrow).clicked() {
+                                        let arrow_btn = egui::Button::new(
+                                            RichText::new(arrow).size(12.0),
+                                        )
+                                        .frame(false)
+                                        .min_size(egui::vec2(14.0, 18.0));
+                                        if ui.add(arrow_btn).clicked() {
                                             toggle_expand = Some(cat);
                                         }
                                         let swatch_col = pal.adapt_rgb(cat.accent_rgb());
                                         let (rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(10.0, 10.0),
+                                            egui::vec2(9.0, 9.0),
                                             egui::Sense::hover(),
                                         );
                                         ui.painter().rect_filled(rect, 2.0, swatch_col);
 
-                                        let lbl = format!(
-                                            "{} {} ({})",
-                                            cat.icon(),
-                                            cat.short_label(),
-                                            g.exts.len()
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(16.0, 18.0),
+                                            egui::Layout::centered_and_justified(
+                                                egui::Direction::LeftToRight,
+                                            ),
+                                            |ui| {
+                                                ui.label(RichText::new(cat.icon()).size(12.5));
+                                            },
                                         );
+
+                                        let lbl = format!("{} ({})", cat.short_label(), g.exts.len());
                                         let resp = ui
                                             .selectable_label(
                                                 is_checked,
@@ -2022,6 +1923,7 @@ impl RightPanelState {
         tree: &ScanTree,
         selection: &mut SelectionState,
         thumb_loader: &mut ThumbnailLoader,
+        media_probe: &mut MediaProbeManager,
         settings: &AppSettings,
         read_only_locked: bool,
     ) -> Option<NodeAction> {
@@ -2405,6 +2307,113 @@ impl RightPanelState {
                     ));
                     ui.end_row();
                 });
+
+            // On-demand Video / Image Technical Metadata Card
+            if media_kind_for_extension(ext).is_some()
+                && !tree.win_attrs[nid.index()].contains(mediastat_core::WinAttrs::OFFLINE_CLOUD)
+            {
+                media_probe.enqueue_node(tree, nid);
+                ui.add_space(6.0);
+                ui.separator();
+                if let Some(m) = tree.media_meta.get(&nid) {
+                    let heading = match m.kind {
+                        MediaKind::Video => t("🎬 Metadatos de Vídeo", "🎬 Video Metadata"),
+                        MediaKind::Image => t("🖼 Metadatos de Imagen", "🖼 Image Metadata"),
+                    };
+                    ui.strong(RichText::new(heading).color(pal.info));
+                    ui.add_space(3.0);
+                    egui::Grid::new("media_inspect_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            if m.width > 0 && m.height > 0 {
+                                ui.strong(t("Resolución:", "Resolution:"));
+                                ui.label(format_resolution(
+                                    m.width,
+                                    m.height,
+                                    m.kind == MediaKind::Video,
+                                ));
+                                ui.end_row();
+                                ui.strong(t("Relación de aspecto:", "Aspect ratio:"));
+                                ui.label(format_aspect_ratio(m.width, m.height));
+                                ui.end_row();
+                            }
+                            if m.kind == MediaKind::Video {
+                                if let Some(dur) = m.duration_secs {
+                                    ui.strong(t("Duración:", "Duration:"));
+                                    ui.label(format_duration(dur));
+                                    ui.end_row();
+                                }
+                                if let Some(fps) = m.fps {
+                                    ui.strong(t("Fotogramas/s (FPS):", "Frame rate (FPS):"));
+                                    ui.label(format_fps(fps));
+                                    ui.end_row();
+                                }
+                                if let Some(kbps) = m.bitrate_kbps {
+                                    ui.strong("Bitrate:");
+                                    ui.label(format_bitrate_kbps(kbps));
+                                    ui.end_row();
+                                }
+                                if !m.codec_or_color.is_empty() {
+                                    ui.strong(t("Códec vídeo:", "Video codec:"));
+                                    ui.label(&m.codec_or_color);
+                                    ui.end_row();
+                                }
+                                if let Some(aud) = &m.audio_codec {
+                                    ui.strong(t("Códec audio:", "Audio codec:"));
+                                    ui.label(aud);
+                                    ui.end_row();
+                                }
+                            } else {
+                                if m.width > 0 && m.height > 0 {
+                                    ui.strong(t("Megapíxeles:", "Megapixels:"));
+                                    ui.label(format_megapixels(m.width, m.height));
+                                    ui.end_row();
+                                    let mp = m.megapixels();
+                                    if mp > 0.01 {
+                                        let kb_per_mp =
+                                            (tree.logical_sizes[nid.index()] as f64 / 1024.0) / mp;
+                                        ui.strong(t("Densidad:", "Density:"));
+                                        ui.label(format!("{kb_per_mp:.0} KB/MP"));
+                                        ui.end_row();
+                                    }
+                                }
+                                if !m.codec_or_color.is_empty() {
+                                    ui.strong(t("Color / Formato:", "Color / Format:"));
+                                    ui.label(&m.codec_or_color);
+                                    ui.end_row();
+                                }
+                                if let Some(dpi) = m.dpi {
+                                    ui.strong("DPI:");
+                                    ui.label(format!("{dpi} DPI"));
+                                    ui.end_row();
+                                }
+                                if let Some(cam) = &m.camera_model {
+                                    ui.strong(t("Cámara (EXIF):", "Camera (EXIF):"));
+                                    ui.label(cam);
+                                    ui.end_row();
+                                }
+                                if let Some(dt) = &m.date_taken {
+                                    ui.strong(t("Fecha captura (EXIF):", "Date taken (EXIF):"));
+                                    ui.label(dt);
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(t(
+                                "Leyendo metadatos multimedia...",
+                                "Reading media metadata...",
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    });
+                }
+            }
 
             ui.add_space(8.0);
             ui.separator();
@@ -3443,5 +3452,98 @@ mod tests {
         assert_eq!(lines[0].split('\t').count(), 5);
         assert!(lines[1].contains("\t2\t"));
         assert!(lines[1].contains("50.0%\t15"));
+    }
+
+    #[test]
+    fn test_right_panel_categories_and_extensions_do_not_autogrow_horizontally() {
+        use std::path::Path;
+        use mediastat_core::WinAttrs;
+
+        let mut tree = ScanTree::new();
+        let root = tree.add_root_target(Path::new(r"D:\Work"));
+        for (i, name) in [
+            "plan.dwg", "video.mp4", "map.gpkg", "temp.bak", "doc.pdf", "img.jpg",
+        ]
+        .iter()
+        .enumerate()
+        {
+            tree.add_child_full(
+                root,
+                name,
+                NodeFlags::empty(),
+                WinAttrs::ARCHIVE,
+                10_000 * (i as u64 + 1),
+                10_000 * (i as u64 + 1),
+                i as u64 + 1,
+                1_700_000_000,
+            );
+        }
+        tree.recompute_aggregates();
+
+        let ctx = egui::Context::default();
+        ctx.set_style(crate::theme::build_theme_style(false));
+        let settings = AppSettings::default();
+        let mut selection = SelectionState::default();
+        let mut thumb = ThumbnailLoader::new(ctx.clone());
+        let mut media_probe = MediaProbeManager::new(ctx.clone());
+        let mut panel = RightPanelState {
+            active_tab: RightTab::Categories,
+            ..Default::default()
+        };
+        let mut float_ext = false;
+
+        let mut widths = Vec::new();
+        let mut cursor_y_after_show = 0.0_f32;
+        for frame in 0..10 {
+            panel.active_tab = if frame < 5 {
+                RightTab::Categories
+            } else {
+                RightTab::Extensions
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut panel_w = 0.0_f32;
+            let _ = ctx.run(raw, |ctx| {
+                egui::SidePanel::right("test_right_panel")
+                    .resizable(true)
+                    .default_width(360.0)
+                    .width_range(160.0..=900.0)
+                    .show(ctx, |ui| {
+                        panel_w = ui.max_rect().width();
+                        panel.show(
+                            ui,
+                            ctx,
+                            &tree,
+                            &mut selection,
+                            &mut thumb,
+                            &mut media_probe,
+                            &settings,
+                            true,
+                            &mut float_ext,
+                            None,
+                        );
+                        cursor_y_after_show = ui.min_rect().height();
+                    });
+                egui::CentralPanel::default().show(ctx, |_ui| {});
+            });
+            widths.push(panel_w);
+        }
+
+        // Panel width must stabilize and NEVER auto-grow across frames, and content must render!
+        let w_first = widths[1];
+        let w_last = *widths.last().unwrap();
+        assert!(
+            (w_last - w_first).abs() <= 1.0 && w_last <= 420.0,
+            "Right panel auto-grew horizontally across frames: {widths:?}"
+        );
+        assert!(
+            cursor_y_after_show > 120.0,
+            "Right panel table did not render visible content (height={cursor_y_after_show})"
+        );
     }
 }
