@@ -3809,7 +3809,10 @@ impl MediaStatApp {
             && !self.selection.is_empty()
         {
             let keep_search_extensions = self.main_tab == MainTab::Search
-                && self.right_panel.active_tab == RightTab::Extensions
+                && matches!(
+                    self.right_panel.active_tab,
+                    RightTab::Extensions | RightTab::Categories
+                )
                 && self.selection.len() > 1;
             if !keep_search_extensions {
                 self.right_panel.active_tab = RightTab::Inspector;
@@ -4482,6 +4485,7 @@ impl MediaStatApp {
                     total_files: self.search_view.total_files_matched,
                     filter_summary: self.search_view.active_filter_summary(&self.tree),
                     has_include_exts: !self.search_view.include_exts_input.trim().is_empty(),
+                    has_selected_categories: !self.search_view.selected_categories.is_empty(),
                 })
             } else {
                 None
@@ -4504,7 +4508,9 @@ impl MediaStatApp {
                     self.main_tab = MainTab::Search;
                     self.search_view
                         .search_for_extensions(&exts, &self.tree, &mut self.settings);
-                    self.right_panel.active_tab = RightTab::Extensions;
+                    if self.right_panel.active_tab == RightTab::Inspector {
+                        self.right_panel.active_tab = RightTab::Extensions;
+                    }
                     self.right_panel.force_global_extensions = false;
                 }
                 RightPanelAction::FilterSearchIncludeExtensions { exts, append } => {
@@ -4515,7 +4521,9 @@ impl MediaStatApp {
                         &self.tree,
                         &mut self.settings,
                     );
-                    self.right_panel.active_tab = RightTab::Extensions;
+                    if self.right_panel.active_tab == RightTab::Inspector {
+                        self.right_panel.active_tab = RightTab::Extensions;
+                    }
                     self.right_panel.force_global_extensions = false;
                 }
                 RightPanelAction::FilterSearchExcludeExtensions(exts) => {
@@ -4525,7 +4533,27 @@ impl MediaStatApp {
                         &self.tree,
                         &mut self.settings,
                     );
-                    self.right_panel.active_tab = RightTab::Extensions;
+                    if self.right_panel.active_tab == RightTab::Inspector {
+                        self.right_panel.active_tab = RightTab::Extensions;
+                    }
+                    self.right_panel.force_global_extensions = false;
+                }
+                RightPanelAction::SearchCategories(cats) => {
+                    self.main_tab = MainTab::Search;
+                    self.search_view
+                        .search_for_categories(&cats, &self.tree, &mut self.settings);
+                    self.right_panel.active_tab = RightTab::Categories;
+                    self.right_panel.force_global_extensions = false;
+                }
+                RightPanelAction::FilterSearchCategories { cats, append } => {
+                    self.main_tab = MainTab::Search;
+                    self.search_view.narrow_to_categories(
+                        &cats,
+                        append,
+                        &self.tree,
+                        &mut self.settings,
+                    );
+                    self.right_panel.active_tab = RightTab::Categories;
                     self.right_panel.force_global_extensions = false;
                 }
                 RightPanelAction::ExportExtensionFiles {

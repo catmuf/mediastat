@@ -41,7 +41,7 @@ pub fn is_previewable_image_ext(ext_lower: &str) -> bool {
     PREVIEWABLE_IMAGE_EXTS.contains(&ext_lower)
 }
 
-/// High-level file category for Advanced Search filtering, Extension badges, and analytics.
+/// High-level file category for Advanced Search filtering, Categories panel, badges, and analytics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FileCategory {
     Image,
@@ -49,22 +49,32 @@ pub enum FileCategory {
     Audio,
     Document,
     CadBim3d,
+    GisMapping,
+    EngineeringSim,
+    DesignFonts,
     ArchiveDisk,
+    DiskImagesVm,
     ExecutableCode,
     DatabaseMail,
+    TempBackup,
     Other,
 }
 
 impl FileCategory {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 14] = [
         Self::Image,
         Self::Video,
         Self::Audio,
         Self::Document,
         Self::CadBim3d,
+        Self::GisMapping,
+        Self::EngineeringSim,
+        Self::DesignFonts,
         Self::ArchiveDisk,
+        Self::DiskImagesVm,
         Self::ExecutableCode,
         Self::DatabaseMail,
+        Self::TempBackup,
         Self::Other,
     ];
 
@@ -79,9 +89,14 @@ impl FileCategory {
             Self::Audio => "Audio",
             Self::Document => t_for(lang, "Documentos / Office", "Documents / Office"),
             Self::CadBim3d => "CAD / BIM / 3D",
-            Self::ArchiveDisk => t_for(lang, "Comprimidos / ISO", "Archives / Disk Images"),
+            Self::GisMapping => t_for(lang, "GIS / Cartografía", "GIS / Mapping"),
+            Self::EngineeringSim => t_for(lang, "Simulación / Ingeniería", "Engineering / Simulation"),
+            Self::DesignFonts => t_for(lang, "Diseño / Edición / Fuentes", "Design / Editing / Fonts"),
+            Self::ArchiveDisk => t_for(lang, "Comprimidos", "Archives"),
+            Self::DiskImagesVm => t_for(lang, "Imágenes de Disco / VMs", "Disk Images / VMs"),
             Self::ExecutableCode => t_for(lang, "Ejecutables / Código", "Executables / Code"),
-            Self::DatabaseMail => t_for(lang, "BD / Correo / Backup", "Databases / Mail / Backup"),
+            Self::DatabaseMail => t_for(lang, "BD / Correo", "Databases / Mail"),
+            Self::TempBackup => t_for(lang, "Temporales / Backups / Logs", "Temp / Backups / Logs"),
             Self::Other => t_for(lang, "Otros", "Other"),
         }
     }
@@ -97,9 +112,14 @@ impl FileCategory {
             Self::Audio => "Audio",
             Self::Document => "Docs",
             Self::CadBim3d => "CAD/3D",
-            Self::ArchiveDisk => t_for(lang, "Archivo", "Archive"),
+            Self::GisMapping => "GIS",
+            Self::EngineeringSim => t_for(lang, "Sim/Ing.", "Eng/Sim"),
+            Self::DesignFonts => t_for(lang, "Diseño", "Design"),
+            Self::ArchiveDisk => t_for(lang, "Comprim.", "Archive"),
+            Self::DiskImagesVm => "ISO/VM",
             Self::ExecutableCode => t_for(lang, "Ejec.", "Exec"),
             Self::DatabaseMail => t_for(lang, "BD/Mail", "DB/Mail"),
+            Self::TempBackup => t_for(lang, "Temp/Bak", "Temp/Bak"),
             Self::Other => t_for(lang, "Otro", "Other"),
         }
     }
@@ -111,9 +131,14 @@ impl FileCategory {
             Self::Audio => "🎵",
             Self::Document => "📄",
             Self::CadBim3d => "📐",
+            Self::GisMapping => "🗺",
+            Self::EngineeringSim => "📊",
+            Self::DesignFonts => "🎨",
             Self::ArchiveDisk => "📦",
+            Self::DiskImagesVm => "💿",
             Self::ExecutableCode => "⚙",
             Self::DatabaseMail => "🗄",
+            Self::TempBackup => "🧹",
             Self::Other => "📁",
         }
     }
@@ -125,9 +150,14 @@ impl FileCategory {
             Self::Audio => [243, 180, 52],
             Self::Document => [220, 72, 76],
             Self::CadBim3d => [56, 189, 248],
+            Self::GisMapping => [20, 184, 166],
+            Self::EngineeringSim => [99, 102, 241],
+            Self::DesignFonts => [236, 72, 153],
             Self::ArchiveDisk => [230, 126, 34],
+            Self::DiskImagesVm => [180, 83, 9],
             Self::ExecutableCode => [130, 145, 165],
             Self::DatabaseMail => [168, 85, 247],
+            Self::TempBackup => [163, 168, 50],
             Self::Other => [120, 130, 142],
         }
     }
@@ -137,7 +167,17 @@ impl FileCategory {
         if ext_lower.is_empty() {
             return Self::Other;
         }
-        if is_known_image_ext(ext_lower) || matches!(ext_lower, "svg" | "ai" | "eps" | "xcf") {
+        // Editable design projects & fonts take precedence over generic raster images (e.g. psd/psb)
+        if matches!(
+            ext_lower,
+            "psd" | "psb" | "ai" | "eps" | "xcf" | "indd" | "indt" | "idml" | "qxd" | "cdr"
+                | "afdesign" | "afphoto" | "afpub" | "fig" | "sketch" | "xd" | "prproj" | "aep"
+                | "drp" | "fcpx" | "veg" | "kdenlive" | "ttf" | "otf" | "woff" | "woff2" | "eot"
+                | "fon" | "pfb"
+        ) {
+            return Self::DesignFonts;
+        }
+        if is_known_image_ext(ext_lower) || ext_lower == "svg" {
             return Self::Image;
         }
         if is_known_video_ext(ext_lower) {
@@ -156,12 +196,25 @@ impl FileCategory {
             "dwg" | "dxf" | "dwf" | "dwfx" | "dgn" | "rvt" | "rfa" | "rte" | "ifc" | "nwd"
             | "nwc" | "nwf" | "skp" | "skb" | "3ds" | "max" | "fbx" | "obj" | "mtl" | "stl"
             | "ply" | "blend" | "c4d" | "ma" | "mb" | "step" | "stp" | "iges" | "igs" | "sat"
-            | "sldprt" | "sldasm" | "slddrw" | "ipt" | "iam" | "catpart" | "catproduct" | "las"
-            | "laz" | "e57" | "rcp" | "rcs" | "shp" | "kml" | "kmz" | "gpx" => Self::CadBim3d,
+            | "sldprt" | "sldasm" | "slddrw" | "ipt" | "iam" | "catpart" | "catproduct" | "rcp"
+            | "rcs" | "imx" | "dae" | "d5mesh" | "tm" | "ls12" | "lum" | "glb" | "gltf" | "usd"
+            | "usdz" | "3dm" => Self::CadBim3d,
 
-            "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "lz4" | "cab"
-            | "iso" | "img" | "vhd" | "vhdx" | "vmdk" | "vdi" | "qcow2" | "wim" | "esd" | "dmg"
-            | "ova" | "ovf" => Self::ArchiveDisk,
+            "shp" | "shx" | "dbf" | "prj" | "cpg" | "sbn" | "sbx" | "gpkg" | "ecw" | "sid"
+            | "adf" | "dem" | "asc" | "grd" | "tfw" | "jgw" | "pgw" | "ovr" | "kml" | "kmz"
+            | "gpx" | "geojson" | "qgs" | "qgz" | "mxd" | "aprx" | "gdb" | "mbtiles" | "osm"
+            | "las" | "laz" | "e57" | "tin" | "xyz" => Self::GisMapping,
+
+            "res" | "hdf" | "hdf5" | "nc" | "netcdf" | "des" | "ed3" | "tcq" | "bc3" | "pzh"
+            | "mat" | "vtk" | "vtu" | "msh" | "cas" | "odb" | "rst" | "s2k" | "edb" | "inp"
+            | "dat" | "parquet" | "avro" | "orc" => Self::EngineeringSim,
+
+            "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "lz4" | "cab" => {
+                Self::ArchiveDisk
+            }
+
+            "iso" | "img" | "vhd" | "vhdx" | "avhdx" | "vmdk" | "vdi" | "qcow2" | "ova" | "ovf"
+            | "wim" | "esd" | "dmg" | "vmem" | "vmsn" | "nvram" => Self::DiskImagesVm,
 
             "exe" | "dll" | "sys" | "msi" | "msp" | "msix" | "appx" | "bat" | "cmd" | "ps1"
             | "psm1" | "vbs" | "wsf" | "sh" | "py" | "rs" | "c" | "cpp" | "h" | "hpp" | "cs"
@@ -170,8 +223,11 @@ impl FileCategory {
             | "go" | "rb" | "pdb" | "lib" | "obj_bin" | "so" | "dylib" => Self::ExecutableCode,
 
             "sql" | "sqlite" | "sqlite3" | "db" | "db3" | "mdb" | "accdb" | "mdf" | "ldf"
-            | "ndf" | "bak" | "bkp" | "dmp" | "dump" | "pst" | "ost" | "eml" | "msg" | "mbox"
-            | "log" | "evtx" | "etl" | "parquet" | "avro" | "orc" => Self::DatabaseMail,
+            | "ndf" | "pst" | "ost" | "eml" | "msg" | "mbox" => Self::DatabaseMail,
+
+            "tmp" | "temp" | "bak" | "bkp" | "backup" | "prestobackup" | "old" | "orig" | "sv$"
+            | "ac$" | "swp" | "swo" | "part" | "crdownload" | "download" | "cache" | "chk"
+            | "dmp" | "mdmp" | "log" | "evtx" | "etl" | "lck" | "lock" => Self::TempBackup,
 
             _ => Self::Other,
         }
@@ -190,9 +246,23 @@ mod tests {
         assert_eq!(FileCategory::from_extension("xlsx"), FileCategory::Document);
         assert_eq!(FileCategory::from_extension("dwg"), FileCategory::CadBim3d);
         assert_eq!(FileCategory::from_extension("rvt"), FileCategory::CadBim3d);
-        assert_eq!(FileCategory::from_extension("vhdx"), FileCategory::ArchiveDisk);
+        assert_eq!(FileCategory::from_extension("imx"), FileCategory::CadBim3d);
+        assert_eq!(FileCategory::from_extension("d5mesh"), FileCategory::CadBim3d);
+        assert_eq!(FileCategory::from_extension("gpkg"), FileCategory::GisMapping);
+        assert_eq!(FileCategory::from_extension("ecw"), FileCategory::GisMapping);
+        assert_eq!(FileCategory::from_extension("res"), FileCategory::EngineeringSim);
+        assert_eq!(FileCategory::from_extension("hdf"), FileCategory::EngineeringSim);
+        assert_eq!(FileCategory::from_extension("psd"), FileCategory::DesignFonts);
+        assert_eq!(FileCategory::from_extension("ttf"), FileCategory::DesignFonts);
+        assert_eq!(FileCategory::from_extension("zip"), FileCategory::ArchiveDisk);
+        assert_eq!(FileCategory::from_extension("vhdx"), FileCategory::DiskImagesVm);
         assert_eq!(FileCategory::from_extension("ps1"), FileCategory::ExecutableCode);
         assert_eq!(FileCategory::from_extension("pst"), FileCategory::DatabaseMail);
+        assert_eq!(FileCategory::from_extension("bak"), FileCategory::TempBackup);
+        assert_eq!(
+            FileCategory::from_extension("prestobackup"),
+            FileCategory::TempBackup
+        );
         assert_eq!(FileCategory::from_extension("xyz_unknown"), FileCategory::Other);
     }
 }

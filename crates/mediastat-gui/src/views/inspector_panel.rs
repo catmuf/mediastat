@@ -20,6 +20,7 @@ use crate::views::sort_header_button;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
     Extensions,
+    Categories,
     Inspector,
 }
 
@@ -38,6 +39,7 @@ pub struct ExtensionsScope<'a> {
     pub total_files: u64,
     pub filter_summary: String,
     pub has_include_exts: bool,
+    pub has_selected_categories: bool,
 }
 
 pub enum RightPanelAction {
@@ -47,6 +49,11 @@ pub enum RightPanelAction {
         append: bool,
     },
     FilterSearchExcludeExtensions(Vec<String>),
+    SearchCategories(Vec<FileCategory>),
+    FilterSearchCategories {
+        cats: Vec<FileCategory>,
+        append: bool,
+    },
     ExportExtensionFiles {
         ext_ids: Vec<u16>,
         use_search_scope: bool,
@@ -213,6 +220,11 @@ pub struct RightPanelState {
     pub ext_filter_query: String,
     pub ext_sort_col: ExtSortColumn,
     pub ext_sort_desc: bool,
+    pub expanded_categories: AHashSet<FileCategory>,
+    pub cat_filter_query: String,
+    pub cat_sort_col: ExtSortColumn,
+    pub cat_sort_desc: bool,
+    cat_anchor: Option<FileCategory>,
     pub force_global_extensions: bool,
     pub hash_state: AsyncHashState,
     cached_owner_node: Option<NodeId>,
@@ -227,6 +239,11 @@ impl Default for RightPanelState {
             ext_filter_query: String::new(),
             ext_sort_col: ExtSortColumn::Size,
             ext_sort_desc: true,
+            expanded_categories: AHashSet::new(),
+            cat_filter_query: String::new(),
+            cat_sort_col: ExtSortColumn::Size,
+            cat_sort_desc: true,
+            cat_anchor: None,
             force_global_extensions: false,
             hash_state: AsyncHashState::default(),
             cached_owner_node: None,
@@ -245,11 +262,15 @@ impl RightPanelState {
         }
     }
 
-    /// Clear transient extension selection/filter state when a new scan or snapshot is loaded.
+    /// Clear transient extension/category selection and filter state when a new scan or snapshot is loaded.
     pub fn clear_for_new_tree(&mut self) {
         self.ext_selection.clear();
         self.ext_filter_query.clear();
+        self.cat_filter_query.clear();
+        self.expanded_categories.clear();
+        self.cat_anchor = None;
     }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -267,21 +288,27 @@ impl RightPanelState {
 
         let ext_lbl = if let Some(sc) = search_scope.as_ref().filter(|_| !self.force_global_extensions) {
             format!(
-                "{} ({})",
-                t("🎨 Extensiones", "🎨 Extensions"),
+                "🎨 Ext. ({})",
                 format_count(sc.entries.len() as u64)
             )
         } else {
-            t("🎨 Extensiones", "🎨 Extensions").to_string()
+            "🎨 Ext.".to_string()
         };
+        let cat_lbl = t("📂 Categorías", "📂 Categories");
         let inspector_lbl = if selection.len() > 1 {
-            format!("🔎 Inspector ({})", selection.len())
+            format!("🔎 Insp. ({})", selection.len())
         } else {
             "🔎 Inspector".to_string()
         };
 
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.active_tab, RightTab::Extensions, ext_lbl);
+            ui.selectable_value(&mut self.active_tab, RightTab::Extensions, ext_lbl)
+                .on_hover_text(t("Lista de extensiones", "Extensions list"));
+            ui.selectable_value(&mut self.active_tab, RightTab::Categories, cat_lbl)
+                .on_hover_text(t(
+                    "Extensiones agrupadas por categoría (desplegables con multi-selección)",
+                    "Extensions grouped by category (expandable with multi-selection)",
+                ));
             ui.selectable_value(&mut self.active_tab, RightTab::Inspector, inspector_lbl);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (icon, tip) = if *float_ext {
@@ -315,6 +342,13 @@ impl RightPanelState {
                 settings.size_metric,
                 &settings.treemap,
                 settings.group_minor_extensions,
+                search_scope,
+            ),
+            RightTab::Categories => self.show_categories(
+                ui,
+                tree,
+                settings.size_metric,
+                &settings.treemap,
                 search_scope,
             ),
             RightTab::Inspector => self
@@ -949,6 +983,1031 @@ impl RightPanelState {
             } else {
                 self.ext_sort_col = col;
                 self.ext_sort_desc = !matches!(col, ExtSortColumn::Ext);
+            }
+        }
+
+        action
+    }
+
+    fn show_categories(
+        &mut self,
+        ui: &mut Ui,
+        tree: &ScanTree,
+        metric: SizeMetric,
+        opts: &TreemapOptions,
+        search_scope: Option<ExtensionsScope<'_>>,
+    ) -> Option<RightPanelAction> {
+        let mut action: Option<RightPanelAction> = None;
+        let using_search_scope = search_scope.is_some() && !self.force_global_extensions;
+        let has_include_exts = search_scope
+            .as_ref()
+            .is_some_and(|sc| sc.has_include_exts);
+        let has_selected_categories = search_scope
+            .as_ref()
+            .is_some_and(|sc| sc.has_selected_categories);
+
+        let (total, scope_pool): (u64, Vec<&ExtensionInfo>) =
+            if let Some(sc) = search_scope.as_ref().filter(|_| !self.force_global_extensions) {
+                let tot = match metric {
+                    SizeMetric::Logical => sc.total_logical_bytes,
+                    SizeMetric::AllocatedOnDisk => sc.total_allocated_bytes,
+                }
+                .max(1);
+                (tot, sc.entries.iter().filter(|e| e.file_count > 0).collect())
+            } else {
+                (
+                    tree.size_for_metric(NodeId::ROOT, metric).max(1),
+                    tree.extensions
+                        .entries()
+                        .iter()
+                        .filter(|e| e.file_count > 0)
+                        .collect(),
+                )
+            };
+
+        let filter_q = self
+            .cat_filter_query
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let groups = build_category_groups(
+            &scope_pool,
+            metric,
+            self.cat_sort_col,
+            self.cat_sort_desc,
+            &filter_q,
+        );
+
+        let selected_entries: Vec<&ExtensionInfo> = self
+            .ext_selection
+            .ids()
+            .iter()
+            .filter_map(|&id| scope_pool.iter().copied().find(|e| e.id == id))
+            .collect();
+
+        // Check whether current selection corresponds cleanly to 1+ complete categories
+        let full_selected_cats: Option<Vec<FileCategory>> = if selected_entries.is_empty() {
+            None
+        } else {
+            let mut full_cats = Vec::new();
+            let mut covered_count = 0usize;
+            for g in &groups {
+                if category_check_state(g, &self.ext_selection) == CategoryCheckState::Checked {
+                    full_cats.push(g.category);
+                    covered_count += g.exts.len();
+                }
+            }
+            if !full_cats.is_empty() && covered_count == selected_entries.len() {
+                Some(full_cats)
+            } else {
+                None
+            }
+        };
+
+        let pal = UiPalette::of(ui);
+        if let Some(sc) = &search_scope {
+            let accent = if using_search_scope {
+                pal.info
+            } else {
+                pal.teal
+            };
+            egui::Frame::NONE
+                .fill(pal.chip_fill(accent))
+                .stroke(pal.chip_stroke(accent))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                    ui.spacing_mut().interact_size.y = 20.0;
+                    ui.horizontal_wrapped(|ui| {
+                        if using_search_scope {
+                            ui.label(
+                                RichText::new(format!(
+                                    "🔍 {} ({} {} · {} {})",
+                                    t("Filtro", "Filter"),
+                                    groups.len(),
+                                    t("cat.", "cats"),
+                                    format_count(sc.total_files),
+                                    t("fich.", "files"),
+                                ))
+                                .small()
+                                .strong()
+                                .color(accent),
+                            )
+                            .on_hover_text(&sc.filter_summary);
+                            if ui
+                                .button(t("🌐 Todo", "🌐 All"))
+                                .on_hover_text(t(
+                                    "Ver categorías de todo el escaneo",
+                                    "View categories across the entire scan",
+                                ))
+                                .clicked()
+                            {
+                                self.force_global_extensions = true;
+                            }
+                            if !groups.is_empty()
+                                && ui
+                                    .button("📊 TSV")
+                                    .on_hover_text(t(
+                                        "Copiar resumen de categorías (TSV para Excel)",
+                                        "Copy categories summary (TSV for Excel)",
+                                    ))
+                                    .clicked()
+                            {
+                                action = Some(RightPanelAction::CopyExtensionsText {
+                                    text: format_categories_tsv(&groups, total),
+                                    is_tsv: true,
+                                });
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(t("🌐 Todo el escaneo", "🌐 Entire scan"))
+                                    .small()
+                                    .strong()
+                                    .color(accent),
+                            );
+                            if ui
+                                .button(t("🔍 Ver filtro", "🔍 Show filter"))
+                                .on_hover_text(t(
+                                    "Volver al desglose de categorías de la búsqueda activa",
+                                    "Return to categories breakdown of the active search",
+                                ))
+                                .clicked()
+                            {
+                                self.force_global_extensions = false;
+                            }
+                        }
+                    });
+                    if using_search_scope && !sc.filter_summary.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&sc.filter_summary).small().weak(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&sc.filter_summary);
+                    }
+                });
+            ui.add_space(4.0);
+        }
+
+        // Quick inline filter + Expand All / Collapse All toolbar
+        if !scope_pool.is_empty() {
+            ui.horizontal(|ui| {
+                let extra_w = if self.cat_filter_query.is_empty() {
+                    48.0
+                } else {
+                    72.0
+                };
+                let avail = (ui.available_width() - extra_w - 8.0).max(80.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.cat_filter_query)
+                        .hint_text(t(
+                            "🔎 Filtrar categoría o ext...",
+                            "🔎 Filter category or ext...",
+                        ))
+                        .desired_width(avail),
+                );
+                if !self.cat_filter_query.is_empty()
+                    && ui
+                        .small_button("✕")
+                        .on_hover_text(t("Limpiar filtro rápido", "Clear quick filter"))
+                        .clicked()
+                {
+                    self.cat_filter_query.clear();
+                }
+                if ui
+                    .small_button("⊞")
+                    .on_hover_text(t(
+                        "Expandir todas las categorías",
+                        "Expand all categories",
+                    ))
+                    .clicked()
+                {
+                    for g in &groups {
+                        self.expanded_categories.insert(g.category);
+                    }
+                }
+                if ui
+                    .small_button("⊟")
+                    .on_hover_text(t(
+                        "Contraer todas las categorías",
+                        "Collapse all categories",
+                    ))
+                    .clicked()
+                {
+                    self.expanded_categories.clear();
+                }
+            });
+            ui.add_space(3.0);
+        }
+
+        // Combined selection summary bar (shared with Extensions tab)
+        if !selected_entries.is_empty() {
+            let sel_bytes: u64 = selected_entries
+                .iter()
+                .map(|e| ext_bytes_for_metric(e, metric))
+                .sum();
+            let sel_files: u64 = selected_entries.iter().map(|e| e.file_count).sum();
+            let sel_pct = (sel_bytes as f64 / total as f64) * 100.0;
+            let sel_ext_names: Vec<String> =
+                selected_entries.iter().map(|e| e.ext.clone()).collect();
+            let sel_ext_ids: Vec<u16> = selected_entries.iter().map(|e| e.id).collect();
+            let accent = if self.ext_selection.highlight_on_map {
+                pal.warning
+            } else {
+                pal.accent
+            };
+            let summary_head = if let Some(cats) = &full_selected_cats {
+                format!(
+                    "✓ {} {} ({} {}) · {} ({sel_pct:.1}%) · {} {}",
+                    cats.len(),
+                    t("cat.", "cats"),
+                    format_count(selected_entries.len() as u64),
+                    t("ext.", "exts"),
+                    format_bytes(sel_bytes),
+                    format_count(sel_files),
+                    t("fich.", "files"),
+                )
+            } else {
+                format!(
+                    "✓ {} {} · {} ({sel_pct:.1}%) · {} {}",
+                    format_count(selected_entries.len() as u64),
+                    t("ext.", "exts"),
+                    format_bytes(sel_bytes),
+                    format_count(sel_files),
+                    t("fich.", "files"),
+                )
+            };
+            egui::Frame::NONE
+                .fill(pal.chip_fill(accent))
+                .stroke(pal.chip_stroke(accent))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(5.0, 2.0);
+                    ui.spacing_mut().interact_size.y = 20.0;
+                    ui.label(RichText::new(summary_head).small().strong().color(accent));
+                    ui.horizontal_wrapped(|ui| {
+                        if using_search_scope {
+                            if ui
+                                .button(t("🎯 Filtrar", "🎯 Filter"))
+                                .on_hover_text(t(
+                                    "Filtrar la búsqueda actual por la selección",
+                                    "Filter current search to the selection",
+                                ))
+                                .clicked()
+                            {
+                                action = Some(if let Some(cats) = full_selected_cats.clone() {
+                                    RightPanelAction::FilterSearchCategories {
+                                        cats,
+                                        append: false,
+                                    }
+                                } else {
+                                    RightPanelAction::FilterSearchIncludeExtensions {
+                                        exts: sel_ext_names.clone(),
+                                        append: false,
+                                    }
+                                });
+                            }
+                        } else if ui
+                            .button(t("🔍 Buscar", "🔍 Search"))
+                            .on_hover_text(t(
+                                "Buscar todos los ficheros de la selección",
+                                "Search all files matching the selection",
+                            ))
+                            .clicked()
+                        {
+                            action = Some(if let Some(cats) = full_selected_cats.clone() {
+                                RightPanelAction::SearchCategories(cats)
+                            } else {
+                                RightPanelAction::SearchExtensions(sel_ext_names.clone())
+                            });
+                        }
+                        if ui
+                            .button(t("🚫 Excluir", "🚫 Exclude"))
+                            .on_hover_text(t(
+                                "Excluir las extensiones seleccionadas en Búsqueda",
+                                "Exclude the selected extensions in Search",
+                            ))
+                            .clicked()
+                        {
+                            action = Some(RightPanelAction::FilterSearchExcludeExtensions(
+                                sel_ext_names.clone(),
+                            ));
+                        }
+                        if ui
+                            .button("📤")
+                            .on_hover_text(t(
+                                "Exportar ficheros de la selección (Excel .xlsx / CSV / ...)",
+                                "Export files of the selection (Excel .xlsx / CSV / ...)",
+                            ))
+                            .clicked()
+                        {
+                            action = Some(RightPanelAction::ExportExtensionFiles {
+                                ext_ids: sel_ext_ids.clone(),
+                                use_search_scope: using_search_scope,
+                            });
+                        }
+                        let map_lbl = if self.ext_selection.highlight_on_map {
+                            t("🎨 Mapa ✓", "🎨 Map ✓")
+                        } else {
+                            t("🎨 Mapa", "🎨 Map")
+                        };
+                        if ui
+                            .selectable_label(self.ext_selection.highlight_on_map, map_lbl)
+                            .on_hover_text(t(
+                                "Activar o pausar el resaltado de extensiones seleccionadas en el Mapa",
+                                "Toggle highlighting of selected extensions on the Map",
+                            ))
+                            .clicked()
+                        {
+                            self.ext_selection.highlight_on_map =
+                                !self.ext_selection.highlight_on_map;
+                        }
+                        if ui
+                            .button("✕")
+                            .on_hover_text(t("Limpiar selección", "Clear selection"))
+                            .clicked()
+                        {
+                            self.ext_selection.clear();
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+
+        if groups.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(28.0);
+                let msg = if !filter_q.is_empty() {
+                    t(
+                        "No hay categorías ni extensiones que coincidan con el filtro rápido.",
+                        "No categories or extensions match the quick filter.",
+                    )
+                } else if using_search_scope {
+                    t(
+                        "No hay ficheros que coincidan con los filtros de búsqueda actuales.",
+                        "No files match the current search filters.",
+                    )
+                } else {
+                    t("Sin categorías.", "No categories.")
+                };
+                ui.label(RichText::new(msg).weak());
+            });
+            return action;
+        }
+
+        // Flatten visible rows (Category headers + expanded child extensions)
+        let auto_expand = !filter_q.is_empty();
+        let mut flat_rows: Vec<CategoryTableRow<'_>> = Vec::with_capacity(groups.len() * 4);
+        let mut all_visible_ext_ids: Vec<u16> = Vec::new();
+        let mut all_visible_ext_refs: Vec<&ExtensionInfo> = Vec::new();
+        for (gi, g) in groups.iter().enumerate() {
+            flat_rows.push(CategoryTableRow::Category(gi));
+            for &e in &g.exts {
+                all_visible_ext_ids.push(e.id);
+                all_visible_ext_refs.push(e);
+            }
+            if auto_expand || self.expanded_categories.contains(&g.category) {
+                for &e in &g.exts {
+                    flat_rows.push(CategoryTableRow::Extension(gi, e));
+                }
+            }
+        }
+        let visible_child_ids: Vec<u16> = flat_rows
+            .iter()
+            .filter_map(|r| match r {
+                CategoryTableRow::Extension(_, e) => Some(e.id),
+                CategoryTableRow::Category(_) => None,
+            })
+            .collect();
+
+        let all_visible_selected = !all_visible_ext_ids.is_empty()
+            && all_visible_ext_ids
+                .iter()
+                .all(|&id| self.ext_selection.contains(id));
+
+        let mut sort_clicked: Option<ExtSortColumn> = None;
+        let mut master_toggle: Option<bool> = None;
+        let mut toggle_expand: Option<FileCategory> = None;
+        let mut pending_cat_check: Option<(usize, bool)> = None;
+        let mut pending_cat_click: Option<(usize, Modifiers)> = None;
+        let mut pending_cat_dblclick: Option<FileCategory> = None;
+        let mut pending_cat_rclick: Option<usize> = None;
+        let mut pending_cat_op: Option<CatTreeOp> = None;
+        let mut pending_ext_check: Option<(u16, bool)> = None;
+        let mut pending_ext_click: Option<(u16, Modifiers)> = None;
+        let mut pending_ext_dblclick: Option<String> = None;
+        let mut pending_ext_rclick: Option<u16> = None;
+        let mut pending_ext_op: Option<ExtSelectionOp> = None;
+
+        egui::ScrollArea::horizontal()
+            .id_salt("cat_table_hscroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                TableBuilder::new(ui)
+                    .striped(true)
+                    .resizable(true)
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, false])
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::exact(24.0)) // Tri-state / child checkbox
+                    .column(Column::initial(126.0).at_least(86.0).clip(true))
+                    .column(Column::initial(76.0).at_least(58.0))
+                    .column(Column::initial(48.0).at_least(40.0))
+                    .column(Column::remainder().at_least(56.0))
+                    .header(24.0, |mut h| {
+                        h.col(|ui| {
+                            let mut all_chk = all_visible_selected;
+                            if ui
+                                .checkbox(&mut all_chk, "")
+                                .on_hover_text(t(
+                                    "Seleccionar / deseleccionar todas las categorías visibles",
+                                    "Select / deselect all visible categories",
+                                ))
+                                .changed()
+                            {
+                                master_toggle = Some(all_chk);
+                            }
+                        });
+                        h.col(|ui| {
+                            if sort_header_button(
+                                ui,
+                                t("Categoría / Ext", "Category / Ext"),
+                                self.cat_sort_col == ExtSortColumn::Ext,
+                                self.cat_sort_desc,
+                            ) {
+                                sort_clicked = Some(ExtSortColumn::Ext);
+                            }
+                        });
+                        h.col(|ui| {
+                            if sort_header_button(
+                                ui,
+                                t("Tamaño", "Size"),
+                                self.cat_sort_col == ExtSortColumn::Size,
+                                self.cat_sort_desc,
+                            ) {
+                                sort_clicked = Some(ExtSortColumn::Size);
+                            }
+                        });
+                        h.col(|ui| {
+                            if sort_header_button(
+                                ui,
+                                "%",
+                                self.cat_sort_col == ExtSortColumn::Percent,
+                                self.cat_sort_desc,
+                            ) {
+                                sort_clicked = Some(ExtSortColumn::Percent);
+                            }
+                        });
+                        h.col(|ui| {
+                            if sort_header_button(
+                                ui,
+                                t("Ficheros", "Files"),
+                                self.cat_sort_col == ExtSortColumn::Files,
+                                self.cat_sort_desc,
+                            ) {
+                                sort_clicked = Some(ExtSortColumn::Files);
+                            }
+                        });
+                    })
+                    .body(|body| {
+                        body.rows(22.0, flat_rows.len(), |mut row| {
+                            match flat_rows[row.index()] {
+                                CategoryTableRow::Category(gi) => {
+                                    let g = &groups[gi];
+                                    let cat = g.category;
+                                    let chk_state = category_check_state(g, &self.ext_selection);
+                                    let is_checked = chk_state == CategoryCheckState::Checked;
+                                    let is_partial = chk_state == CategoryCheckState::Partial;
+                                    let is_expanded = auto_expand
+                                        || self.expanded_categories.contains(&cat);
+                                    row.set_selected(is_checked);
+
+                                    // Compute right-click targets for this category row
+                                    let in_active_sel = chk_state != CategoryCheckState::Unchecked;
+                                    let menu_exts: Vec<&ExtensionInfo> =
+                                        if in_active_sel && !selected_entries.is_empty() {
+                                            selected_entries.clone()
+                                        } else {
+                                            g.exts.clone()
+                                        };
+                                    let menu_cats: Option<Vec<FileCategory>> = if in_active_sel {
+                                        full_selected_cats.clone()
+                                    } else {
+                                        Some(vec![cat])
+                                    };
+
+                                    // Col 0: Tri-state Checkbox
+                                    row.col(|ui| {
+                                        let mut chk = is_checked;
+                                        if ui
+                                            .add(
+                                                egui::Checkbox::without_text(&mut chk)
+                                                    .indeterminate(is_partial),
+                                            )
+                                            .changed()
+                                        {
+                                            // Clicking an indeterminate checkbox selects the whole category
+                                            pending_cat_check = Some((gi, !is_checked));
+                                        }
+                                    });
+
+                                    // Col 1: Expand arrow + accent swatch + Category label + (ext count)
+                                    row.col(|ui| {
+                                        let arrow = if is_expanded { "▾" } else { "▸" };
+                                        if ui.small_button(arrow).clicked() {
+                                            toggle_expand = Some(cat);
+                                        }
+                                        let swatch_col = pal.adapt_rgb(cat.accent_rgb());
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(10.0, 10.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(rect, 2.0, swatch_col);
+
+                                        let lbl = format!(
+                                            "{} {} ({})",
+                                            cat.icon(),
+                                            cat.short_label(),
+                                            g.exts.len()
+                                        );
+                                        let resp = ui
+                                            .selectable_label(
+                                                is_checked,
+                                                RichText::new(lbl).strong(),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{} {} — {} {} · {}",
+                                                cat.icon(),
+                                                cat.label(),
+                                                g.exts.len(),
+                                                t("extensiones", "extensions"),
+                                                t(
+                                                    "▸ para desplegar tipos · Clic/Ctrl/Shift para multi-seleccionar · Doble clic para filtrar · Clic derecho para acciones",
+                                                    "▸ to expand types · Click/Ctrl/Shift to multi-select · Double-click to filter · Right-click for actions"
+                                                )
+                                            ));
+                                        wire_cat_cell_response(
+                                            resp,
+                                            gi,
+                                            cat,
+                                            is_expanded,
+                                            in_active_sel,
+                                            &menu_exts,
+                                            menu_cats.as_deref(),
+                                            &groups,
+                                            total,
+                                            metric,
+                                            using_search_scope,
+                                            has_include_exts,
+                                            has_selected_categories,
+                                            &self.ext_selection,
+                                            &mut pending_cat_click,
+                                            &mut pending_cat_dblclick,
+                                            &mut pending_cat_rclick,
+                                            &mut pending_cat_op,
+                                            &mut action,
+                                        );
+                                    });
+
+                                    // Col 2: Category Size
+                                    row.col(|ui| {
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format_bytes(g.total_bytes)).strong(),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        wire_cat_cell_response(
+                                            resp,
+                                            gi,
+                                            cat,
+                                            is_expanded,
+                                            in_active_sel,
+                                            &menu_exts,
+                                            menu_cats.as_deref(),
+                                            &groups,
+                                            total,
+                                            metric,
+                                            using_search_scope,
+                                            has_include_exts,
+                                            has_selected_categories,
+                                            &self.ext_selection,
+                                            &mut pending_cat_click,
+                                            &mut pending_cat_dblclick,
+                                            &mut pending_cat_rclick,
+                                            &mut pending_cat_op,
+                                            &mut action,
+                                        );
+                                    });
+
+                                    // Col 3: Category %
+                                    row.col(|ui| {
+                                        let pct = (g.total_bytes as f64 / total as f64) * 100.0;
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{pct:.1}%")).strong(),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        wire_cat_cell_response(
+                                            resp,
+                                            gi,
+                                            cat,
+                                            is_expanded,
+                                            in_active_sel,
+                                            &menu_exts,
+                                            menu_cats.as_deref(),
+                                            &groups,
+                                            total,
+                                            metric,
+                                            using_search_scope,
+                                            has_include_exts,
+                                            has_selected_categories,
+                                            &self.ext_selection,
+                                            &mut pending_cat_click,
+                                            &mut pending_cat_dblclick,
+                                            &mut pending_cat_rclick,
+                                            &mut pending_cat_op,
+                                            &mut action,
+                                        );
+                                    });
+
+                                    // Col 4: Category Files
+                                    row.col(|ui| {
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format_count(g.total_files)).strong(),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        wire_cat_cell_response(
+                                            resp,
+                                            gi,
+                                            cat,
+                                            is_expanded,
+                                            in_active_sel,
+                                            &menu_exts,
+                                            menu_cats.as_deref(),
+                                            &groups,
+                                            total,
+                                            metric,
+                                            using_search_scope,
+                                            has_include_exts,
+                                            has_selected_categories,
+                                            &self.ext_selection,
+                                            &mut pending_cat_click,
+                                            &mut pending_cat_dblclick,
+                                            &mut pending_cat_rclick,
+                                            &mut pending_cat_op,
+                                            &mut action,
+                                        );
+                                    });
+                                }
+
+                                CategoryTableRow::Extension(gi, info) => {
+                                    let g = &groups[gi];
+                                    let cat = g.category;
+                                    let bytes = ext_bytes_for_metric(info, metric);
+                                    let is_sel = self.ext_selection.contains(info.id);
+                                    row.set_selected(is_sel);
+
+                                    let name = ext_display_name(&info.ext);
+                                    let pct_of_cat = if g.total_bytes > 0 {
+                                        (bytes as f64 / g.total_bytes as f64) * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let hover_tip = format!(
+                                        "{name} — {} {} ({pct_of_cat:.1}% {})\n{}",
+                                        cat.icon(),
+                                        cat.label(),
+                                        t("de esta categoría", "of this category"),
+                                        t(
+                                            "Clic/Ctrl/Shift para multi-seleccionar · Doble clic para filtrar · Clic derecho para acciones",
+                                            "Click/Ctrl/Shift to multi-select · Double-click to filter · Right-click for actions"
+                                        )
+                                    );
+                                    let menu_targets: Vec<&ExtensionInfo> =
+                                        if is_sel && !selected_entries.is_empty() {
+                                            selected_entries.clone()
+                                        } else {
+                                            vec![info]
+                                        };
+
+                                    // Col 0: Individual extension checkbox
+                                    row.col(|ui| {
+                                        let mut chk = is_sel;
+                                        if ui.checkbox(&mut chk, "").changed() {
+                                            pending_ext_check = Some((info.id, chk));
+                                        }
+                                    });
+
+                                    // Col 1: Indented mini-cushion + extension name
+                                    row.col(|ui| {
+                                        ui.add_space(16.0);
+                                        let rgb = extension_display_color(tree, info.id, opts);
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(12.0, 10.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        draw_mini_cushion_rect(ui.painter(), rect, rgb, opts);
+
+                                        let resp = ui
+                                            .selectable_label(is_sel, &name)
+                                            .on_hover_text(&hover_tip);
+                                        wire_ext_cell_response(
+                                            resp,
+                                            info,
+                                            cat,
+                                            &menu_targets,
+                                            &all_visible_ext_refs,
+                                            total,
+                                            metric,
+                                            0,
+                                            0,
+                                            using_search_scope,
+                                            has_include_exts,
+                                            &self.ext_selection,
+                                            &mut pending_ext_click,
+                                            &mut pending_ext_dblclick,
+                                            &mut pending_ext_rclick,
+                                            &mut pending_ext_op,
+                                            &mut action,
+                                        );
+                                    });
+
+                                    // Col 2: Size
+                                    row.col(|ui| {
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format_bytes(bytes)).small(),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        wire_ext_cell_response(
+                                            resp,
+                                            info,
+                                            cat,
+                                            &menu_targets,
+                                            &all_visible_ext_refs,
+                                            total,
+                                            metric,
+                                            0,
+                                            0,
+                                            using_search_scope,
+                                            has_include_exts,
+                                            &self.ext_selection,
+                                            &mut pending_ext_click,
+                                            &mut pending_ext_dblclick,
+                                            &mut pending_ext_rclick,
+                                            &mut pending_ext_op,
+                                            &mut action,
+                                        );
+                                    });
+
+                                    // Col 3: %
+                                    row.col(|ui| {
+                                        let pct = (bytes as f64 / total as f64) * 100.0;
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{pct:.1}%")).small(),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        wire_ext_cell_response(
+                                            resp,
+                                            info,
+                                            cat,
+                                            &menu_targets,
+                                            &all_visible_ext_refs,
+                                            total,
+                                            metric,
+                                            0,
+                                            0,
+                                            using_search_scope,
+                                            has_include_exts,
+                                            &self.ext_selection,
+                                            &mut pending_ext_click,
+                                            &mut pending_ext_dblclick,
+                                            &mut pending_ext_rclick,
+                                            &mut pending_ext_op,
+                                            &mut action,
+                                        );
+                                    });
+
+                                    // Col 4: Files
+                                    row.col(|ui| {
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format_count(info.file_count))
+                                                    .small(),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        wire_ext_cell_response(
+                                            resp,
+                                            info,
+                                            cat,
+                                            &menu_targets,
+                                            &all_visible_ext_refs,
+                                            total,
+                                            metric,
+                                            0,
+                                            0,
+                                            using_search_scope,
+                                            has_include_exts,
+                                            &self.ext_selection,
+                                            &mut pending_ext_click,
+                                            &mut pending_ext_dblclick,
+                                            &mut pending_ext_rclick,
+                                            &mut pending_ext_op,
+                                            &mut action,
+                                        );
+                                    });
+                                }
+                            }
+                        });
+                    });
+            });
+
+        // Apply deferred interactions
+        if let Some(chk_all) = master_toggle {
+            if chk_all {
+                self.ext_selection.select_all(&all_visible_ext_ids);
+            } else {
+                for &id in &all_visible_ext_ids {
+                    self.ext_selection.set_checked(id, false);
+                }
+            }
+        }
+        if let Some(cat) = toggle_expand {
+            if !self.expanded_categories.remove(&cat) {
+                self.expanded_categories.insert(cat);
+            }
+        }
+        if let Some((gi, checked)) = pending_cat_check {
+            if let Some(g) = groups.get(gi) {
+                for &e in &g.exts {
+                    self.ext_selection.set_checked(e.id, checked);
+                }
+                self.cat_anchor = Some(g.category);
+            }
+        }
+        if let Some((gi, mods)) = pending_cat_click {
+            if let Some(g) = groups.get(gi) {
+                if mods.shift {
+                    let anchor_idx = self
+                        .cat_anchor
+                        .and_then(|a| groups.iter().position(|x| x.category == a))
+                        .unwrap_or(gi);
+                    let (lo, hi) = if anchor_idx <= gi {
+                        (anchor_idx, gi)
+                    } else {
+                        (gi, anchor_idx)
+                    };
+                    if !mods.ctrl && !mods.command {
+                        self.ext_selection.clear();
+                    }
+                    for grp in &groups[lo..=hi] {
+                        for &e in &grp.exts {
+                            self.ext_selection.set_checked(e.id, true);
+                        }
+                    }
+                } else if mods.ctrl || mods.command {
+                    let all_sel =
+                        category_check_state(g, &self.ext_selection) == CategoryCheckState::Checked;
+                    for &e in &g.exts {
+                        self.ext_selection.set_checked(e.id, !all_sel);
+                    }
+                    self.cat_anchor = Some(g.category);
+                } else {
+                    let is_sole_full_cat = full_selected_cats
+                        .as_ref()
+                        .is_some_and(|cs| cs.len() == 1 && cs[0] == g.category);
+                    if is_sole_full_cat {
+                        self.ext_selection.clear();
+                    } else {
+                        self.ext_selection.clear();
+                        for &e in &g.exts {
+                            self.ext_selection.set_checked(e.id, true);
+                        }
+                        self.cat_anchor = Some(g.category);
+                    }
+                }
+            }
+        }
+        if let Some(gi) = pending_cat_rclick {
+            if let Some(g) = groups.get(gi) {
+                if category_check_state(g, &self.ext_selection) == CategoryCheckState::Unchecked {
+                    self.ext_selection.clear();
+                    for &e in &g.exts {
+                        self.ext_selection.set_checked(e.id, true);
+                    }
+                    self.cat_anchor = Some(g.category);
+                }
+            }
+        }
+        if let Some(op) = pending_cat_op {
+            match op {
+                CatTreeOp::ToggleExpand(cat) => {
+                    if !self.expanded_categories.remove(&cat) {
+                        self.expanded_categories.insert(cat);
+                    }
+                }
+                CatTreeOp::ExpandAll => {
+                    for g in &groups {
+                        self.expanded_categories.insert(g.category);
+                    }
+                }
+                CatTreeOp::CollapseAll => {
+                    self.expanded_categories.clear();
+                }
+                CatTreeOp::SelectAllVisible => {
+                    self.ext_selection.select_all(&all_visible_ext_ids);
+                }
+                CatTreeOp::Clear => {
+                    self.ext_selection.clear();
+                }
+                CatTreeOp::HighlightCategory(gi, enable) => {
+                    if enable {
+                        if let Some(g) = groups.get(gi) {
+                            if category_check_state(g, &self.ext_selection)
+                                == CategoryCheckState::Unchecked
+                            {
+                                self.ext_selection.clear();
+                                for &e in &g.exts {
+                                    self.ext_selection.set_checked(e.id, true);
+                                }
+                            }
+                        }
+                        self.ext_selection.highlight_on_map = true;
+                    } else {
+                        self.ext_selection.highlight_on_map = false;
+                    }
+                }
+            }
+        }
+        if let Some(cat) = pending_cat_dblclick {
+            action = Some(if using_search_scope {
+                RightPanelAction::FilterSearchCategories {
+                    cats: vec![cat],
+                    append: false,
+                }
+            } else {
+                RightPanelAction::SearchCategories(vec![cat])
+            });
+        }
+        if let Some((id, chk)) = pending_ext_check {
+            self.ext_selection.set_checked(id, chk);
+        }
+        if let Some((id, mods)) = pending_ext_click {
+            self.ext_selection.handle_click(id, mods, &visible_child_ids);
+        }
+        if let Some(id) = pending_ext_rclick {
+            self.ext_selection.ensure_for_context_menu(id);
+        }
+        if let Some(op) = pending_ext_op {
+            match op {
+                ExtSelectionOp::SelectAllVisible => {
+                    self.ext_selection.select_all(&all_visible_ext_ids);
+                }
+                ExtSelectionOp::InvertVisible => {
+                    self.ext_selection.invert(&all_visible_ext_ids);
+                }
+                ExtSelectionOp::SelectCategory(cat) => {
+                    self.ext_selection
+                        .select_category(cat, &all_visible_ext_refs);
+                }
+                ExtSelectionOp::Clear => self.ext_selection.clear(),
+                ExtSelectionOp::HighlightSet(id, enable) => {
+                    if enable {
+                        self.ext_selection.ensure_for_context_menu(id);
+                        self.ext_selection.highlight_on_map = true;
+                    } else {
+                        self.ext_selection.highlight_on_map = false;
+                    }
+                }
+            }
+        }
+        if let Some(ext) = pending_ext_dblclick {
+            action = Some(if using_search_scope {
+                RightPanelAction::FilterSearchIncludeExtensions {
+                    exts: vec![ext],
+                    append: false,
+                }
+            } else {
+                RightPanelAction::SearchExtensions(vec![ext])
+            });
+        }
+        if let Some(col) = sort_clicked {
+            if self.cat_sort_col == col {
+                self.cat_sort_desc = !self.cat_sort_desc;
+            } else {
+                self.cat_sort_col = col;
+                self.cat_sort_desc = !matches!(col, ExtSortColumn::Ext);
             }
         }
 
@@ -1782,6 +2841,453 @@ pub(crate) fn format_extensions_tsv(
     lines.join("\r\n")
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CategoryGroup<'a> {
+    pub category: FileCategory,
+    pub exts: Vec<&'a ExtensionInfo>,
+    pub total_bytes: u64,
+    pub total_files: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CategoryCheckState {
+    Unchecked,
+    Partial,
+    Checked,
+}
+
+enum CategoryTableRow<'a> {
+    Category(usize),
+    Extension(usize, &'a ExtensionInfo),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CatTreeOp {
+    ToggleExpand(FileCategory),
+    ExpandAll,
+    CollapseAll,
+    SelectAllVisible,
+    Clear,
+    HighlightCategory(usize, bool),
+}
+
+pub(crate) fn category_check_state(
+    group: &CategoryGroup<'_>,
+    sel: &ExtensionSelectionState,
+) -> CategoryCheckState {
+    if group.exts.is_empty() {
+        return CategoryCheckState::Unchecked;
+    }
+    let count = group
+        .exts
+        .iter()
+        .filter(|e| sel.contains(e.id))
+        .count();
+    if count == 0 {
+        CategoryCheckState::Unchecked
+    } else if count == group.exts.len() {
+        CategoryCheckState::Checked
+    } else {
+        CategoryCheckState::Partial
+    }
+}
+
+pub(crate) fn build_category_groups<'a>(
+    pool: &[&'a ExtensionInfo],
+    metric: SizeMetric,
+    sort_col: ExtSortColumn,
+    sort_desc: bool,
+    filter_q: &str,
+) -> Vec<CategoryGroup<'a>> {
+    let mut buckets: [Vec<&'a ExtensionInfo>; FileCategory::ALL.len()] =
+        std::array::from_fn(|_| Vec::new());
+
+    for &info in pool {
+        if info.file_count == 0 {
+            continue;
+        }
+        let cat = FileCategory::from_extension(&info.ext);
+        if let Some(idx) = FileCategory::ALL.iter().position(|&c| c == cat) {
+            buckets[idx].push(info);
+        }
+    }
+
+    let mut groups: Vec<CategoryGroup<'a>> = Vec::with_capacity(FileCategory::ALL.len());
+    for (idx, mut exts) in buckets.into_iter().enumerate() {
+        if exts.is_empty() {
+            continue;
+        }
+        let cat = FileCategory::ALL[idx];
+        if !filter_q.is_empty() {
+            let cat_matches = cat.label().to_ascii_lowercase().contains(filter_q)
+                || cat.short_label().to_ascii_lowercase().contains(filter_q);
+            if !cat_matches {
+                exts.retain(|e| ext_matches_quick_filter(e, filter_q));
+                if exts.is_empty() {
+                    continue;
+                }
+            }
+        }
+        exts.sort_unstable_by(|a, b| {
+            ext_bytes_for_metric(b, metric)
+                .cmp(&ext_bytes_for_metric(a, metric))
+                .then_with(|| b.file_count.cmp(&a.file_count))
+                .then_with(|| a.ext.cmp(&b.ext))
+        });
+        let total_bytes: u64 = exts
+            .iter()
+            .map(|e| ext_bytes_for_metric(e, metric))
+            .sum();
+        let total_files: u64 = exts.iter().map(|e| e.file_count).sum();
+        groups.push(CategoryGroup {
+            category: cat,
+            exts,
+            total_bytes,
+            total_files,
+        });
+    }
+
+    groups.sort_unstable_by(|a, b| {
+        let ord = match sort_col {
+            ExtSortColumn::Ext => a
+                .category
+                .label()
+                .to_ascii_lowercase()
+                .cmp(&b.category.label().to_ascii_lowercase()),
+            ExtSortColumn::Size | ExtSortColumn::Percent => a
+                .total_bytes
+                .cmp(&b.total_bytes)
+                .then_with(|| a.total_files.cmp(&b.total_files)),
+            ExtSortColumn::Files => a
+                .total_files
+                .cmp(&b.total_files)
+                .then_with(|| a.total_bytes.cmp(&b.total_bytes)),
+        };
+        if sort_desc {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+    groups
+}
+
+pub(crate) fn format_categories_tsv(groups: &[CategoryGroup<'_>], total: u64) -> String {
+    let denom = total.max(1) as f64;
+    let mut lines = Vec::with_capacity(groups.len() + 1);
+    lines.push(format!(
+        "{}\t{}\t{}\t%\t{}",
+        t("Categoría", "Category"),
+        t("Extensiones", "Extensions"),
+        t("Tamaño", "Size"),
+        t("Ficheros", "Files"),
+    ));
+    for g in groups {
+        let pct = (g.total_bytes as f64 / denom) * 100.0;
+        lines.push(format!(
+            "{}\t{}\t{}\t{pct:.1}%\t{}",
+            g.category.label(),
+            g.exts.len(),
+            format_bytes(g.total_bytes),
+            g.total_files,
+        ));
+    }
+    lines.join("\r\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wire_cat_cell_response(
+    resp: egui::Response,
+    gi: usize,
+    cat: FileCategory,
+    is_expanded: bool,
+    in_active_sel: bool,
+    menu_exts: &[&ExtensionInfo],
+    menu_cats: Option<&[FileCategory]>,
+    all_groups: &[CategoryGroup<'_>],
+    total: u64,
+    metric: SizeMetric,
+    using_search_scope: bool,
+    has_include_exts: bool,
+    has_selected_categories: bool,
+    ext_selection: &ExtensionSelectionState,
+    pending_cat_click: &mut Option<(usize, Modifiers)>,
+    pending_cat_dblclick: &mut Option<FileCategory>,
+    pending_cat_rclick: &mut Option<usize>,
+    pending_cat_op: &mut Option<CatTreeOp>,
+    action: &mut Option<RightPanelAction>,
+) {
+    if resp.double_clicked() {
+        *pending_cat_dblclick = Some(cat);
+    } else if resp.clicked() {
+        *pending_cat_click = Some((gi, resp.ctx.input(|i| i.modifiers)));
+    }
+    if resp.secondary_clicked() {
+        *pending_cat_rclick = Some(gi);
+    }
+
+    resp.context_menu(|ui| {
+        let target_exts: Vec<String> = menu_exts.iter().map(|e| e.ext.clone()).collect();
+        let target_ids: Vec<u16> = menu_exts.iter().map(|e| e.id).collect();
+        let non_empty_exts: Vec<String> = menu_exts
+            .iter()
+            .filter(|e| !e.ext.is_empty())
+            .map(|e| e.ext.clone())
+            .collect();
+
+        let target_lbl = if let Some(cats) = menu_cats {
+            if cats.len() == 1 {
+                format!("{} {}", cats[0].icon(), cats[0].short_label())
+            } else {
+                format!("{} {}", cats.len(), t("categorías", "categories"))
+            }
+        } else {
+            format!(
+                "{} {}",
+                menu_exts.len(),
+                t("ext. seleccionadas", "selected exts")
+            )
+        };
+
+        let sum_b: u64 = menu_exts
+            .iter()
+            .map(|e| ext_bytes_for_metric(e, metric))
+            .sum();
+        let sum_f: u64 = menu_exts.iter().map(|e| e.file_count).sum();
+        ui.label(
+            RichText::new(format!(
+                "{target_lbl} ({} {}) · {} · {} {}",
+                menu_exts.len(),
+                t("ext.", "exts"),
+                format_bytes(sum_b),
+                format_count(sum_f),
+                t("fich.", "files"),
+            ))
+            .small()
+            .strong(),
+        );
+        ui.separator();
+
+        // 1. Search & filter actions
+        if using_search_scope {
+            if ui
+                .button(format!(
+                    "🎯 {} {target_lbl}",
+                    t("Filtrar búsqueda actual por", "Filter current search by")
+                ))
+                .clicked()
+            {
+                *action = Some(if let Some(cats) = menu_cats {
+                    RightPanelAction::FilterSearchCategories {
+                        cats: cats.to_vec(),
+                        append: false,
+                    }
+                } else {
+                    RightPanelAction::FilterSearchIncludeExtensions {
+                        exts: target_exts.clone(),
+                        append: false,
+                    }
+                });
+                ui.close_menu();
+            }
+            let can_append = if menu_cats.is_some() {
+                has_selected_categories
+            } else {
+                has_include_exts
+            };
+            if can_append
+                && ui
+                    .button(format!(
+                        "➕ {} {target_lbl}",
+                        t("Añadir al filtro actual:", "Append to current filter:")
+                    ))
+                    .clicked()
+            {
+                *action = Some(if let Some(cats) = menu_cats {
+                    RightPanelAction::FilterSearchCategories {
+                        cats: cats.to_vec(),
+                        append: true,
+                    }
+                } else {
+                    RightPanelAction::FilterSearchIncludeExtensions {
+                        exts: target_exts.clone(),
+                        append: true,
+                    }
+                });
+                ui.close_menu();
+            }
+            if ui
+                .button(format!(
+                    "🚫 {} {target_lbl}",
+                    t("Excluir de la búsqueda actual:", "Exclude from current search:")
+                ))
+                .clicked()
+            {
+                *action = Some(RightPanelAction::FilterSearchExcludeExtensions(
+                    target_exts.clone(),
+                ));
+                ui.close_menu();
+            }
+        }
+        if ui
+            .button(format!(
+                "🔎 {} {target_lbl}",
+                t("Buscar todos los ficheros de", "Search all files of")
+            ))
+            .clicked()
+        {
+            *action = Some(if let Some(cats) = menu_cats {
+                RightPanelAction::SearchCategories(cats.to_vec())
+            } else {
+                RightPanelAction::SearchExtensions(target_exts.clone())
+            });
+            ui.close_menu();
+        }
+        if !using_search_scope
+            && ui
+                .button(format!(
+                    "🚫 {} {target_lbl}",
+                    t("Buscar excluyendo", "Search excluding")
+                ))
+                .clicked()
+        {
+            *action = Some(RightPanelAction::FilterSearchExcludeExtensions(
+                target_exts.clone(),
+            ));
+            ui.close_menu();
+        }
+
+        ui.separator();
+
+        // 2. Map highlighting, export & clipboard
+        if ext_selection.highlight_on_map && in_active_sel {
+            if ui
+                .button(t("🎨 Pausar resaltado en Mapa", "🎨 Pause Map highlight"))
+                .clicked()
+            {
+                *pending_cat_op = Some(CatTreeOp::HighlightCategory(gi, false));
+                ui.close_menu();
+            }
+        } else if ui
+            .button(format!(
+                "🎨 {} {target_lbl}",
+                t("Resaltar en Mapa:", "Highlight on Map:")
+            ))
+            .clicked()
+        {
+            *pending_cat_op = Some(CatTreeOp::HighlightCategory(gi, true));
+            ui.close_menu();
+        }
+
+        if ui
+            .button(format!(
+                "📤 {} {target_lbl} (.xlsx / CSV...)",
+                t("Exportar ficheros de", "Export files of")
+            ))
+            .clicked()
+        {
+            *action = Some(RightPanelAction::ExportExtensionFiles {
+                ext_ids: target_ids,
+                use_search_scope: using_search_scope,
+            });
+            ui.close_menu();
+        }
+
+        if ui
+            .button(t(
+                "📋 Copiar lista de extensiones",
+                "📋 Copy extension list",
+            ))
+            .clicked()
+        {
+            let csv = target_exts
+                .iter()
+                .map(|e| format_ext_token(e))
+                .collect::<Vec<_>>()
+                .join(", ");
+            *action = Some(RightPanelAction::CopyExtensionsText {
+                text: csv,
+                is_tsv: false,
+            });
+            ui.close_menu();
+        }
+
+        if ui
+            .button(t(
+                "📊 Copiar resumen de categorías (TSV)",
+                "📊 Copy categories summary (TSV)",
+            ))
+            .clicked()
+        {
+            *action = Some(RightPanelAction::CopyExtensionsText {
+                text: format_categories_tsv(all_groups, total),
+                is_tsv: true,
+            });
+            ui.close_menu();
+        }
+
+        ui.separator();
+
+        // 3. Tree & selection helpers
+        let toggle_lbl = if is_expanded {
+            t("▾ Contraer tipos", "▾ Collapse types")
+        } else {
+            t("▸ Desplegar tipos", "▸ Expand types")
+        };
+        if ui.button(toggle_lbl).clicked() {
+            *pending_cat_op = Some(CatTreeOp::ToggleExpand(cat));
+            ui.close_menu();
+        }
+        if ui
+            .button(t("⊞ Expandir todas", "⊞ Expand all"))
+            .clicked()
+        {
+            *pending_cat_op = Some(CatTreeOp::ExpandAll);
+            ui.close_menu();
+        }
+        if ui
+            .button(t("⊟ Contraer todas", "⊟ Collapse all"))
+            .clicked()
+        {
+            *pending_cat_op = Some(CatTreeOp::CollapseAll);
+            ui.close_menu();
+        }
+        if ui
+            .button(t(
+                "☑ Seleccionar todas las visibles",
+                "☑ Select all visible",
+            ))
+            .clicked()
+        {
+            *pending_cat_op = Some(CatTreeOp::SelectAllVisible);
+            ui.close_menu();
+        }
+        if !ext_selection.is_empty()
+            && ui
+                .button(t("✕ Limpiar selección", "✕ Clear selection"))
+                .clicked()
+        {
+            *pending_cat_op = Some(CatTreeOp::Clear);
+            ui.close_menu();
+        }
+
+        // 4. Pre-scan exclusion filter
+        if !non_empty_exts.is_empty() {
+            ui.separator();
+            if ui
+                .button(format!(
+                    "🛑 {} (*.ext)",
+                    t("Excluir en futuros escaneos", "Exclude from future scans")
+                ))
+                .clicked()
+            {
+                *action = Some(RightPanelAction::ExcludeExtensionsInPreScan(non_empty_exts));
+                ui.close_menu();
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1888,5 +3394,54 @@ mod tests {
         assert!(ext_matches_quick_filter(&data[4], "<none>"));
         assert!(ext_matches_quick_filter(&data[0], "cad"));
         assert!(!ext_matches_quick_filter(&data[3], "cad"));
+    }
+
+    #[test]
+    fn test_category_grouping_sorting_and_tsv() {
+        let data = [
+            make_ext(1, "mp4", 6_000, 10),
+            make_ext(2, "mov", 4_000, 5),
+            make_ext(3, "gpkg", 7_000, 3),
+            make_ext(4, "bak", 2_000, 20),
+            make_ext(5, "xyz_custom", 1_000, 2),
+        ];
+        let pool: Vec<&ExtensionInfo> = data.iter().collect();
+
+        // 1. Default sort by size descending: Video (10_000) > GIS (7_000) > TempBackup (2_000) > Other (1_000)
+        let groups = build_category_groups(&pool, SizeMetric::Logical, ExtSortColumn::Size, true, "");
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0].category, FileCategory::Video);
+        assert_eq!(groups[0].total_bytes, 10_000);
+        assert_eq!(groups[0].total_files, 15);
+        assert_eq!(groups[0].exts.len(), 2);
+        assert_eq!(groups[0].exts[0].ext, "mp4");
+        assert_eq!(groups[0].exts[1].ext, "mov");
+        assert_eq!(groups[1].category, FileCategory::GisMapping);
+        assert_eq!(groups[2].category, FileCategory::TempBackup);
+        assert_eq!(groups[3].category, FileCategory::Other);
+
+        // 2. Tri-state check on Video group (Unchecked -> Partial -> Checked)
+        let mut sel = ExtensionSelectionState::default();
+        assert_eq!(category_check_state(&groups[0], &sel), CategoryCheckState::Unchecked);
+        sel.set_checked(1, true);
+        assert_eq!(category_check_state(&groups[0], &sel), CategoryCheckState::Partial);
+        sel.set_checked(2, true);
+        assert_eq!(category_check_state(&groups[0], &sel), CategoryCheckState::Checked);
+
+        // 3. Quick filter by child extension ("mov") keeps only Video with just "mov"
+        let filtered =
+            build_category_groups(&pool, SizeMetric::Logical, ExtSortColumn::Size, true, "mov");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].category, FileCategory::Video);
+        assert_eq!(filtered[0].exts.len(), 1);
+        assert_eq!(filtered[0].exts[0].ext, "mov");
+
+        // 4. TSV export includes header + 4 category rows with exact percentage
+        let tsv = format_categories_tsv(&groups, 20_000);
+        let lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0].split('\t').count(), 5);
+        assert!(lines[1].contains("\t2\t"));
+        assert!(lines[1].contains("50.0%\t15"));
     }
 }

@@ -293,6 +293,49 @@ impl SearchViewState {
         self.execute_search(tree, settings);
     }
 
+    /// Jump directly to searching all files belonging to one or more categories.
+    pub fn search_for_categories(
+        &mut self,
+        cats: &[FileCategory],
+        tree: &ScanTree,
+        settings: &mut AppSettings,
+    ) {
+        if cats.is_empty() {
+            return;
+        }
+        self.reset_filters();
+        for &c in cats {
+            if !self.selected_categories.contains(&c) {
+                self.selected_categories.push(c);
+            }
+        }
+        self.execute_search(tree, settings);
+    }
+
+    /// Narrow the CURRENT search (preserving age, size, folder scope, and attribute filters)
+    /// to one or more categories. When `append` is true, merges into `selected_categories`.
+    pub fn narrow_to_categories(
+        &mut self,
+        cats: &[FileCategory],
+        append: bool,
+        tree: &ScanTree,
+        settings: &mut AppSettings,
+    ) {
+        if cats.is_empty() {
+            return;
+        }
+        self.include_files = true;
+        if !append {
+            self.selected_categories.clear();
+        }
+        for &c in cats {
+            if !self.selected_categories.contains(&c) {
+                self.selected_categories.push(c);
+            }
+        }
+        self.execute_search(tree, settings);
+    }
+
     /// Scope search inside a specific directory (from Tree context menu).
     pub fn search_in_folder(&mut self, folder: NodeId, tree: &ScanTree, settings: &mut AppSettings) {
         self.scope_folder = Some(folder);
@@ -887,7 +930,7 @@ impl SearchViewState {
             egui::Frame::group(ui.style())
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
-                    // Row A: 9 File Categories
+                    // Row A: 14 File Categories
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(t("Categorías:", "Categories:"));
                         for cat in FileCategory::ALL {
@@ -2259,5 +2302,59 @@ mod tests {
         assert_eq!(s.include_exts_input, "bak, pdf");
         assert_eq!(s.exclude_exts_input, "");
         assert_eq!(s.results, vec![f_bak, f_pdf]);
+    }
+
+    #[test]
+    fn test_search_for_and_narrow_to_categories() {
+        let mut tree = ScanTree::new();
+        let root = tree.add_root_target(Path::new(r"D:\Cats"));
+        let f_mp4 = tree.add_child_full(
+            root,
+            "clip.mp4",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            500,
+            500,
+            1,
+            1_700_000_000,
+        );
+        let f_gpkg = tree.add_child_full(
+            root,
+            "map.gpkg",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            400,
+            400,
+            2,
+            1_700_000_000,
+        );
+        let f_bak = tree.add_child_full(
+            root,
+            "old.bak",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            300,
+            300,
+            3,
+            1_700_000_000,
+        );
+        tree.recompute_aggregates();
+
+        let mut settings = AppSettings::default();
+        let mut s = SearchViewState::default();
+
+        s.search_for_categories(&[FileCategory::Video], &tree, &mut settings);
+        assert_eq!(s.results, vec![f_mp4]);
+
+        s.min_logical_val = 200.0;
+        s.min_logical_unit = SizeUnit::Bytes;
+        s.narrow_to_categories(&[FileCategory::GisMapping], true, &tree, &mut settings);
+        assert_eq!(s.selected_categories, vec![FileCategory::Video, FileCategory::GisMapping]);
+        assert_eq!(s.results, vec![f_mp4, f_gpkg]);
+
+        s.narrow_to_categories(&[FileCategory::TempBackup], false, &tree, &mut settings);
+        assert_eq!(s.selected_categories, vec![FileCategory::TempBackup]);
+        assert_eq!(s.results, vec![f_bak]);
+        assert_eq!(s.min_logical_val, 200.0);
     }
 }

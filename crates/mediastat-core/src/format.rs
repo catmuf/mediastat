@@ -379,7 +379,7 @@ pub fn extension_color_for_palette(ext_lower: &str, palette: VizColorPalette) ->
     }
 }
 
-/// Palette-aware semantic color for each of the 9 high-level file categories (0 I/O).
+/// Palette-aware semantic color for each of the 14 high-level file categories (0 I/O).
 pub fn category_color_for_palette(cat: FileCategory, palette: VizColorPalette) -> [u8; 3] {
     match palette {
         VizColorPalette::WinDirStatClassic => {
@@ -389,9 +389,14 @@ pub fn category_color_for_palette(cat: FileCategory, palette: VizColorPalette) -
                 FileCategory::Audio => [255, 170, 0],
                 FileCategory::Document => [255, 0, 255],
                 FileCategory::CadBim3d => [0, 255, 255],
+                FileCategory::GisMapping => [0, 190, 170],
+                FileCategory::EngineeringSim => [90, 110, 255],
+                FileCategory::DesignFonts => [255, 90, 180],
                 FileCategory::ArchiveDisk => [255, 255, 0],
+                FileCategory::DiskImagesVm => [200, 110, 0],
                 FileCategory::ExecutableCode => [170, 0, 255],
                 FileCategory::DatabaseMail => [255, 0, 0],
+                FileCategory::TempBackup => [175, 190, 40],
                 FileCategory::Other => [170, 170, 170],
             };
             make_bright_color(raw, GRAPH_PALETTE_BRIGHTNESS)
@@ -403,9 +408,14 @@ pub fn category_color_for_palette(cat: FileCategory, palette: VizColorPalette) -
             FileCategory::Audio => [240, 228, 66],
             FileCategory::Document => [204, 121, 167],
             FileCategory::CadBim3d => [86, 180, 233],
+            FileCategory::GisMapping => [0, 140, 140],
+            FileCategory::EngineeringSim => [70, 95, 190],
+            FileCategory::DesignFonts => [225, 110, 185],
             FileCategory::ArchiveDisk => [230, 159, 0],
+            FileCategory::DiskImagesVm => [175, 105, 0],
             FileCategory::ExecutableCode => [120, 134, 152],
             FileCategory::DatabaseMail => [213, 94, 0],
+            FileCategory::TempBackup => [165, 170, 60],
             FileCategory::Other => [92, 100, 112],
         },
         VizColorPalette::SysAdminThermal => match cat {
@@ -414,9 +424,14 @@ pub fn category_color_for_palette(cat: FileCategory, palette: VizColorPalette) -
             FileCategory::Audio => [255, 204, 0],
             FileCategory::Document => [76, 166, 255],
             FileCategory::CadBim3d => [56, 210, 248],
+            FileCategory::GisMapping => [20, 210, 175],
+            FileCategory::EngineeringSim => [115, 110, 255],
+            FileCategory::DesignFonts => [255, 80, 190],
             FileCategory::ArchiveDisk => [168, 85, 247],
+            FileCategory::DiskImagesVm => [215, 110, 35],
             FileCategory::ExecutableCode => [88, 98, 112],
             FileCategory::DatabaseMail => [255, 0, 170],
+            FileCategory::TempBackup => [185, 195, 45],
             FileCategory::Other => [64, 72, 84],
         },
     }
