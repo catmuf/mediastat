@@ -319,6 +319,8 @@ pub struct DirStats {
     pub total_files: u64,
     pub total_dirs: u64,
     pub max_mtime: i64,
+    #[serde(default)]
+    pub max_ctime: i64,
 }
 
 /// Group of duplicate files detected by BLAKE3 (full exact or fast sparse >64 MiB).
@@ -386,6 +388,9 @@ pub struct ScanTree {
     #[serde(default)]
     pub file_ids: Vec<u64>,
     pub mtimes: Vec<i64>,
+    /// File/folder creation Unix timestamp in seconds (`0` if unavailable / legacy snapshot).
+    #[serde(default)]
+    pub ctimes: Vec<i64>,
 
     /// Contiguous UTF-8 slab holding all node basenames (and full root paths for root targets).
     pub names: StringArena,
@@ -443,6 +448,7 @@ impl ScanTree {
             allocated_sizes: Vec::with_capacity(estimated_nodes),
             file_ids: Vec::with_capacity(estimated_nodes),
             mtimes: Vec::with_capacity(estimated_nodes),
+            ctimes: Vec::with_capacity(estimated_nodes),
             names: StringArena::with_capacity(estimated_nodes.saturating_mul(20)),
             extensions: ExtensionTable::new(),
             owners: OwnerTable::new(),
@@ -467,6 +473,7 @@ impl ScanTree {
             0,
             0,
             0,
+            0,
         );
         tree
     }
@@ -485,7 +492,7 @@ impl ScanTree {
         let n = self.parents.len();
         let per_node = std::mem::size_of::<NodeId>() * 4
             + std::mem::size_of::<u64>() * 4
-            + std::mem::size_of::<i64>()
+            + std::mem::size_of::<i64>() * 2
             + std::mem::size_of::<u16>() * 5;
         n * per_node
             + self.names.byte_len()
@@ -502,6 +509,7 @@ impl ScanTree {
             0,
             NodeFlags::IS_DIR | NodeFlags::IS_ROOT_TARGET,
             WinAttrs::empty(),
+            0,
             0,
             0,
             0,
@@ -568,6 +576,32 @@ impl ScanTree {
         file_id: u64,
         mtime: i64,
     ) -> NodeId {
+        self.add_child_full_with_ctime(
+            parent,
+            name,
+            flags,
+            win_attrs,
+            logical_size,
+            allocated_size,
+            file_id,
+            mtime,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_child_full_with_ctime(
+        &mut self,
+        parent: NodeId,
+        name: &str,
+        flags: NodeFlags,
+        win_attrs: WinAttrs,
+        logical_size: u64,
+        allocated_size: u64,
+        file_id: u64,
+        mtime: i64,
+        ctime: i64,
+    ) -> NodeId {
         let ext_id = if flags.contains(NodeFlags::IS_DIR) {
             0
         } else {
@@ -584,6 +618,7 @@ impl ScanTree {
             allocated_size,
             file_id,
             mtime,
+            ctime,
         )
     }
 
@@ -599,6 +634,7 @@ impl ScanTree {
         allocated_size: u64,
         file_id: u64,
         mtime: i64,
+        ctime: i64,
     ) -> NodeId {
         let id = NodeId(self.parents.len() as u32);
         let (off, len) = self.names.push(name);
@@ -616,6 +652,7 @@ impl ScanTree {
         self.allocated_sizes.push(allocated_size);
         self.file_ids.push(file_id);
         self.mtimes.push(mtime);
+        self.ctimes.push(ctime);
 
         if parent.is_some() {
             let p_idx = parent.index();
@@ -629,6 +666,44 @@ impl ScanTree {
             }
         }
         id
+    }
+
+    pub fn set_ctime(&mut self, id: NodeId, ctime: i64) {
+        if id.index() < self.ctimes.len() {
+            self.ctimes[id.index()] = ctime;
+        }
+    }
+
+    /// Effective creation timestamp for display/filtering:
+    /// uses the node's own creation time when known, falling back to `DirStats::max_ctime` for folders.
+    #[inline]
+    pub fn effective_ctime(&self, id: NodeId) -> i64 {
+        let idx = id.index();
+        let own = self.ctimes.get(idx).copied().unwrap_or(0);
+        if own > 0 {
+            own
+        } else if idx < self.flags.len() && self.flags[idx].contains(NodeFlags::IS_DIR) {
+            self.dir_stats.get(&id).map(|d| d.max_ctime).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Effective modification timestamp for display/filtering (`DirStats::max_mtime` for folders).
+    #[inline]
+    pub fn effective_mtime(&self, id: NodeId) -> i64 {
+        let idx = id.index();
+        if idx >= self.mtimes.len() {
+            return 0;
+        }
+        if self.flags[idx].contains(NodeFlags::IS_DIR) {
+            self.dir_stats
+                .get(&id)
+                .map(|d| d.max_mtime.max(self.mtimes[idx]))
+                .unwrap_or(self.mtimes[idx])
+        } else {
+            self.mtimes[idx]
+        }
     }
 
     pub fn set_owner(&mut self, id: NodeId, owner_name: &str) {
@@ -803,6 +878,7 @@ impl ScanTree {
                 let my_logical = self.logical_sizes[idx];
                 let my_alloc = self.allocated_sizes[idx];
                 let my_mtime = self.mtimes[idx].max(my_stats.max_mtime);
+                let my_ctime = self.ctimes[idx].max(my_stats.max_ctime);
 
                 if parent.is_some() {
                     let p_idx = parent.index();
@@ -813,6 +889,7 @@ impl ScanTree {
                     p_stats.total_files += my_stats.total_files;
                     p_stats.total_dirs += my_stats.total_dirs + 1;
                     p_stats.max_mtime = p_stats.max_mtime.max(my_mtime);
+                    p_stats.max_ctime = p_stats.max_ctime.max(my_ctime);
                 }
             } else {
                 let logical = self.logical_sizes[idx];
@@ -838,6 +915,7 @@ impl ScanTree {
                     let p_stats = self.dir_stats.entry(parent).or_default();
                     p_stats.total_files += 1;
                     p_stats.max_mtime = p_stats.max_mtime.max(self.mtimes[idx]);
+                    p_stats.max_ctime = p_stats.max_ctime.max(self.ctimes[idx]);
                 }
             }
         }

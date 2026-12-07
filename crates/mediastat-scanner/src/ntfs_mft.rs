@@ -152,6 +152,7 @@ pub fn try_scan_ntfs_mft(
         logical_size: u64,
         allocated_size: u64,
         mtime_secs: i64,
+        ctime_secs: i64,
     }
 
     let mut records: AHashMap<u64, MftNode> = AHashMap::with_capacity(total_records / 2);
@@ -278,7 +279,7 @@ pub fn try_scan_ntfs_mft(
                     flags.insert(NodeFlags::IS_HIDDEN);
                 }
 
-                let child_id = tree.add_child_full(
+                let child_id = tree.add_child_full_with_ctime(
                     tree_parent,
                     &node.name,
                     flags,
@@ -287,6 +288,7 @@ pub fn try_scan_ntfs_mft(
                     if node.is_dir { 0 } else { node.allocated_size },
                     if node.is_dir { 0 } else { kid_ref },
                     node.mtime_secs,
+                    node.ctime_secs,
                 );
                 if node.is_dir && !node.is_symlink {
                     queue.push_back((kid_ref, child_id));
@@ -424,6 +426,7 @@ pub fn try_scan_ntfs_mft(
         let mut logical_size = 0u64;
         let mut allocated_size = 0u64;
         let mut mtime_secs = 0i64;
+        let mut ctime_secs = 0i64;
         let mut is_hidden = false;
         let mut is_symlink = false;
 
@@ -447,6 +450,8 @@ pub fn try_scan_ntfs_mft(
                         u16::from_le_bytes([rec[attr_off + 20], rec[attr_off + 21]]) as usize;
                     let p = attr_off + val_off;
                     if p + 36 <= attr_off + attr_len {
+                        let ctime_ft = u64::from_le_bytes(rec[p..p + 8].try_into().ok()?);
+                        ctime_secs = filetime_to_unix_secs(ctime_ft);
                         let mtime_ft = u64::from_le_bytes(rec[p + 8..p + 16].try_into().ok()?);
                         mtime_secs = filetime_to_unix_secs(mtime_ft);
                         let file_attrs = u32::from_le_bytes(rec[p + 32..p + 36].try_into().ok()?);
@@ -517,6 +522,7 @@ pub fn try_scan_ntfs_mft(
             logical_size,
             allocated_size,
             mtime_secs,
+            ctime_secs,
         })
     }
 }

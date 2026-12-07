@@ -1,6 +1,8 @@
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::t;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SizeComparison {
     #[default]
@@ -15,6 +17,71 @@ pub enum AgeComparison {
     Ignore,
     OlderThanDays,
     NewerThanDays,
+}
+
+/// Which file timestamp an age filter (`Older than >` / `Newer than <`) evaluates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DateFilterField {
+    #[default]
+    Modified,
+    Created,
+    Either,
+}
+
+impl DateFilterField {
+    pub const ALL: [Self; 3] = [Self::Modified, Self::Created, Self::Either];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Modified => t("Modificado", "Modified"),
+            Self::Created => t("Creado", "Created"),
+            Self::Either => t("Cualquiera (Modif./Creado)", "Either (Mod./Created)"),
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Modified => t("Modif.", "Mod."),
+            Self::Created => t("Creado", "Created"),
+            Self::Either => t("Modif./Creado", "Mod./Created"),
+        }
+    }
+
+    /// Evaluate optional `older_cut` (`ts <= older_cut`) and `newer_cut` (`ts >= newer_cut`) bounds
+    /// against `mtime` and `ctime`.
+    #[inline]
+    pub fn matches_bounds(
+        self,
+        older_cut: Option<i64>,
+        newer_cut: Option<i64>,
+        mtime: i64,
+        ctime: i64,
+    ) -> bool {
+        if older_cut.is_none() && newer_cut.is_none() {
+            return true;
+        }
+        let check_ts = |ts: i64| -> bool {
+            if ts <= 0 {
+                return false;
+            }
+            if let Some(cut) = older_cut {
+                if ts > cut {
+                    return false;
+                }
+            }
+            if let Some(cut) = newer_cut {
+                if ts < cut {
+                    return false;
+                }
+            }
+            true
+        };
+        match self {
+            Self::Modified => check_ts(mtime),
+            Self::Created => check_ts(ctime),
+            Self::Either => check_ts(mtime) || check_ts(ctime),
+        }
+    }
 }
 
 /// WinDirStat 2.10-compatible pre-scan & live filtering configuration.
@@ -33,9 +100,12 @@ pub struct FilterConfig {
     /// Optional file size filter.
     pub size_cmp: SizeComparison,
     pub size_bytes: u64,
-    /// Optional file modification age filter.
+    /// Optional file age filter.
     pub age_cmp: AgeComparison,
     pub age_days: u32,
+    /// Which timestamp (`Modified`, `Created`, or `Either`) the age filter evaluates.
+    #[serde(default)]
+    pub age_field: DateFilterField,
     /// Skip reading content of OneDrive/Azure File Sync cloud-only offline files (Anti-Hydration).
     pub protect_cloud_offline_files: bool,
 }
@@ -52,6 +122,7 @@ impl Default for FilterConfig {
             size_bytes: 0,
             age_cmp: AgeComparison::Ignore,
             age_days: 0,
+            age_field: DateFilterField::Modified,
             protect_cloud_offline_files: true,
         }
     }
@@ -67,6 +138,7 @@ pub struct CompiledFilters {
     pub size_cmp: SizeComparison,
     pub size_bytes: u64,
     pub age_cmp: AgeComparison,
+    pub age_field: DateFilterField,
     pub age_cutoff_unix: Option<i64>,
     pub protect_cloud_offline_files: bool,
 }
@@ -100,6 +172,7 @@ impl CompiledFilters {
             size_cmp: cfg.size_cmp,
             size_bytes: cfg.size_bytes,
             age_cmp: cfg.age_cmp,
+            age_field: cfg.age_field,
             age_cutoff_unix,
             protect_cloud_offline_files: cfg.protect_cloud_offline_files,
         })
@@ -119,6 +192,7 @@ impl CompiledFilters {
         full_path: &str,
         logical_size: u64,
         mtime_secs: i64,
+        ctime_secs: i64,
     ) -> bool {
         if self
             .exclude_files
@@ -154,12 +228,22 @@ impl CompiledFilters {
             }
         }
         if let Some(cutoff) = self.age_cutoff_unix {
-            if mtime_secs > 0 {
-                match self.age_cmp {
-                    AgeComparison::OlderThanDays if mtime_secs > cutoff => return true,
-                    AgeComparison::NewerThanDays if mtime_secs < cutoff => return true,
-                    _ => {}
-                }
+            let (older_cut, newer_cut) = match self.age_cmp {
+                AgeComparison::OlderThanDays => (Some(cutoff), None),
+                AgeComparison::NewerThanDays => (None, Some(cutoff)),
+                AgeComparison::Ignore => (None, None),
+            };
+            let has_relevant_ts = match self.age_field {
+                DateFilterField::Modified => mtime_secs > 0,
+                DateFilterField::Created => ctime_secs > 0,
+                DateFilterField::Either => mtime_secs > 0 || ctime_secs > 0,
+            };
+            if has_relevant_ts
+                && !self
+                    .age_field
+                    .matches_bounds(older_cut, newer_cut, mtime_secs, ctime_secs)
+            {
+                return true;
             }
         }
         false
@@ -226,8 +310,35 @@ mod tests {
         let f = CompiledFilters::compile(&cfg, &[]).unwrap();
         assert!(f.is_dir_excluded("node_modules", r"C:\proj\node_modules"));
         assert!(!f.is_dir_excluded("src", r"C:\proj\src"));
-        assert!(f.is_file_excluded("cache.tmp", r"C:\cache.tmp", 5000, 0));
-        assert!(f.is_file_excluded("small.jpg", r"C:\small.jpg", 500, 0));
-        assert!(!f.is_file_excluded("big.jpg", r"C:\big.jpg", 5000, 0));
+        assert!(f.is_file_excluded("cache.tmp", r"C:\cache.tmp", 5000, 0, 0));
+        assert!(f.is_file_excluded("small.jpg", r"C:\small.jpg", 500, 0, 0));
+        assert!(!f.is_file_excluded("big.jpg", r"C:\big.jpg", 5000, 0, 0));
+
+        // Age filtering by Created vs Modified vs Either
+        let now = chrono::Utc::now().timestamp();
+        let old_ts = now - 20 * 86_400;
+        let fresh_ts = now - 86_400;
+        let cfg_created = FilterConfig {
+            age_cmp: AgeComparison::NewerThanDays,
+            age_days: 3,
+            age_field: DateFilterField::Created,
+            ..Default::default()
+        };
+        let fc = CompiledFilters::compile(&cfg_created, &[]).unwrap();
+        // Modified today, created 20 days ago -> excluded when filtering by Created
+        assert!(fc.is_file_excluded("a.pdf", r"C:\a.pdf", 100, fresh_ts, old_ts));
+        // Modified 20 days ago, created yesterday -> kept when filtering by Created
+        assert!(!fc.is_file_excluded("b.pdf", r"C:\b.pdf", 100, old_ts, fresh_ts));
+
+        let cfg_either = FilterConfig {
+            age_cmp: AgeComparison::NewerThanDays,
+            age_days: 3,
+            age_field: DateFilterField::Either,
+            ..Default::default()
+        };
+        let fe = CompiledFilters::compile(&cfg_either, &[]).unwrap();
+        assert!(!fe.is_file_excluded("a.pdf", r"C:\a.pdf", 100, fresh_ts, old_ts));
+        assert!(!fe.is_file_excluded("b.pdf", r"C:\b.pdf", 100, old_ts, fresh_ts));
+        assert!(fe.is_file_excluded("c.pdf", r"C:\c.pdf", 100, old_ts, old_ts));
     }
 }

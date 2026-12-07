@@ -56,6 +56,15 @@ mod tests {
         assert_eq!(sum.total_files, expected_files);
         assert_eq!(sum.duplicate_groups, 1);
 
+        // Verify CreationTime (ctime) was extracted cleanly for scanned files
+        let scanned_files_with_ctime = (1..tree.len())
+            .filter(|&i| !tree.flags[i].contains(mediastat_core::NodeFlags::IS_DIR) && tree.ctimes[i] > 0)
+            .count();
+        assert_eq!(
+            scanned_files_with_ctime as u64, expected_files,
+            "Every scanned file should have a non-zero CreationTime (ctime)"
+        );
+
         #[cfg(windows)]
         if created_hardlink {
             assert_eq!(

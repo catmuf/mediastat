@@ -34,6 +34,7 @@ mod tests {
             1_700_000_000,
         );
         tree1.set_owner(f1, r"CORP\admin");
+        tree1.set_ctime(f1, 1_690_000_000);
         tree1.recompute_aggregates();
 
         let snap1 = dir.path().join("before.mstat");
@@ -42,6 +43,7 @@ mod tests {
         assert_eq!(loaded.summary().total_files, 1);
         assert_eq!(loaded.owner(f1), r"CORP\admin");
         assert_eq!(loaded.win_attrs[f1.index()].to_compact_string(), "AC");
+        assert_eq!(loaded.ctimes[f1.index()], 1_690_000_000);
 
         // Verify legacy v2 `.mstat` snapshots (with extra status/media_kind & media_reports) still load cleanly
         let legacy_v2 = dir.path().join("legacy_v2.mstat");

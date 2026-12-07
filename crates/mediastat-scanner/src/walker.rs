@@ -62,6 +62,7 @@ struct RawEntry {
     allocated_size: u64,
     file_id: u64,
     mtime_secs: i64,
+    ctime_secs: i64,
 }
 
 /// Enable `SE_BACKUP_NAME` and `SE_RESTORE_NAME` on the current process token (exact WinDirStat
@@ -310,7 +311,7 @@ pub fn scan_into_existing_dir(
                 }
             }
 
-            let child_id = tree.add_child_full(
+            let child_id = tree.add_child_full_with_ctime(
                 batch.parent_id,
                 &entry.name,
                 flags,
@@ -319,6 +320,7 @@ pub fn scan_into_existing_dir(
                 entry.allocated_size,
                 entry.file_id,
                 entry.mtime_secs,
+                entry.ctime_secs,
             );
 
             // Traverse into subdirectories unless excluded by WinDirStat reparse rules
@@ -688,6 +690,9 @@ mod nt_query {
                 while off + min_hdr <= raw_bytes.len() {
                     let b = &raw_bytes[off..];
                     let next_off = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+                    let creation_time = i64::from_le_bytes([
+                        b[0x08], b[0x09], b[0x0A], b[0x0B], b[0x0C], b[0x0D], b[0x0E], b[0x0F],
+                    ]) as u64;
                     let last_write = i64::from_le_bytes([
                         b[0x18], b[0x19], b[0x1A], b[0x1B], b[0x1C], b[0x1D], b[0x1E], b[0x1F],
                     ]) as u64;
@@ -807,6 +812,7 @@ mod nt_query {
 
                                 let logical_size = if is_dir { 0 } else { end_of_file };
                                 let mtime_secs = filetime_to_unix_secs(last_write);
+                                let ctime_secs = filetime_to_unix_secs(creation_time);
                                 let full_str = format!(r"{trimmed}\{name}");
                                 let excluded = if is_dir {
                                     filters.is_dir_excluded(&name, &full_str)
@@ -816,6 +822,7 @@ mod nt_query {
                                         &full_str,
                                         logical_size,
                                         mtime_secs,
+                                        ctime_secs,
                                     )
                                 };
 
@@ -851,6 +858,7 @@ mod nt_query {
                                         allocated_size,
                                         file_id: if is_dir { 0 } else { file_id },
                                         mtime_secs,
+                                        ctime_secs,
                                     });
                                 }
                             }
@@ -1027,12 +1035,15 @@ fn read_dir_fast(
                 let ft = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
                     | (data.ftLastWriteTime.dwLowDateTime as u64);
                 let mtime_secs = filetime_to_unix_secs(ft);
+                let cft = ((data.ftCreationTime.dwHighDateTime as u64) << 32)
+                    | (data.ftCreationTime.dwLowDateTime as u64);
+                let ctime_secs = filetime_to_unix_secs(cft);
 
                 let full_str = format!(r"{trimmed}\{name}");
                 let excluded = if is_dir {
                     filters.is_dir_excluded(&name, &full_str)
                 } else {
-                    filters.is_file_excluded(&name, &full_str, logical_size, mtime_secs)
+                    filters.is_file_excluded(&name, &full_str, logical_size, mtime_secs, ctime_secs)
                 };
 
                 if !excluded {
@@ -1059,6 +1070,7 @@ fn read_dir_fast(
                         allocated_size,
                         file_id: 0,
                         mtime_secs,
+                        ctime_secs,
                     });
                 }
             }
@@ -1145,12 +1157,18 @@ fn read_dir_fast(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        let ctime_secs = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         let full_str = dir.join(&name).to_string_lossy().into_owned();
 
         let excluded = if is_dir {
             filters.is_dir_excluded(&name, &full_str)
         } else {
-            filters.is_file_excluded(&name, &full_str, logical_size, mtime_secs)
+            filters.is_file_excluded(&name, &full_str, logical_size, mtime_secs, ctime_secs)
         };
         if excluded {
             continue;
@@ -1187,6 +1205,7 @@ fn read_dir_fast(
             allocated_size,
             file_id: 0,
             mtime_secs,
+            ctime_secs,
         });
     }
 

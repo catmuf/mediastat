@@ -8,9 +8,9 @@ use mediastat_core::{
 };
 use rusqlite::{params, Connection};
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 
-/// Persist a complete `ScanTree` into a compact SQLite WAL `.mstat` snapshot file (v3 lean schema).
+/// Persist a complete `ScanTree` into a compact SQLite WAL `.mstat` snapshot file (v4 lean schema).
 pub fn save_snapshot(tree: &ScanTree, path: &Path) -> Result<()> {
     if path.exists() {
         let _ = std::fs::remove_file(path);
@@ -50,7 +50,8 @@ pub fn save_snapshot(tree: &ScanTree, path: &Path) -> Result<()> {
             owner_id INTEGER NOT NULL DEFAULT 0,
             logical_size INTEGER NOT NULL,
             allocated_size INTEGER NOT NULL,
-            mtime INTEGER NOT NULL
+            mtime INTEGER NOT NULL,
+            ctime INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE duplicate_groups (
@@ -97,8 +98,8 @@ pub fn save_snapshot(tree: &ScanTree, path: &Path) -> Result<()> {
 
     {
         let mut stmt_node = tx.prepare(
-            "INSERT INTO nodes(id, parent_id, name, ext_id, flags, win_attrs, owner_id, logical_size, allocated_size, mtime)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO nodes(id, parent_id, name, ext_id, flags, win_attrs, owner_id, logical_size, allocated_size, mtime, ctime)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         for i in 1..tree.len() {
             let nid = NodeId(i as u32);
@@ -114,6 +115,7 @@ pub fn save_snapshot(tree: &ScanTree, path: &Path) -> Result<()> {
                 tree.logical_sizes[i] as i64,
                 tree.allocated_sizes[i] as i64,
                 tree.mtimes[i],
+                tree.ctimes.get(i).copied().unwrap_or(0),
             ])?;
         }
     }
@@ -220,8 +222,49 @@ pub fn load_snapshot(path: &Path) -> Result<ScanTree> {
         }
     }
 
-    // Load nodes (retrocompatible with v1, v2, and v3 schemas)
-    if schema_ver >= 2 {
+    // Load nodes (retrocompatible with v1, v2, v3, and v4 schemas)
+    if schema_ver >= 4 {
+        let mut stmt = conn.prepare(
+            "SELECT id, parent_id, name, flags, win_attrs, owner_id, logical_size, allocated_size, mtime, ctime
+             FROM nodes ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u32,
+                r.get::<_, i64>(1)? as u32,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? as u16,
+                r.get::<_, i64>(4)? as u16,
+                r.get::<_, i64>(5)? as usize,
+                r.get::<_, i64>(6)? as u64,
+                r.get::<_, i64>(7)? as u64,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        })?;
+        for row in rows {
+            let (_id, parent_raw, name, flags_bits, attr_bits, owner_idx, logical, alloc, mtime, ctime) =
+                row?;
+            let flags = NodeFlags::from_bits_truncate(flags_bits);
+            let attrs = WinAttrs::from_bits_truncate(attr_bits);
+            let nid = tree.add_child_full_with_ctime(
+                NodeId(parent_raw),
+                &name,
+                flags,
+                attrs,
+                logical,
+                alloc,
+                0,
+                mtime,
+                ctime,
+            );
+            if let Some(oname) = owner_names.get(owner_idx) {
+                if !oname.is_empty() {
+                    tree.set_owner(nid, oname);
+                }
+            }
+        }
+    } else if schema_ver >= 2 {
         let mut stmt = conn.prepare(
             "SELECT id, parent_id, name, flags, win_attrs, owner_id, logical_size, allocated_size, mtime
              FROM nodes ORDER BY id ASC",

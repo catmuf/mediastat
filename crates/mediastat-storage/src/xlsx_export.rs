@@ -158,6 +158,7 @@ pub fn write_xlsx_report(
             t("Categoría", "Category"),
             t("Tamaño (Lógico)", "Logical Size"),
             t("En Disco", "On Disk"),
+            t("Creado", "Created"),
             t("Modificado", "Modified"),
             t("Ruta completa", "Full Path"),
         ];
@@ -200,14 +201,8 @@ pub fn write_xlsx_report(
                 tree.allocated_sizes[idx]
             };
 
-            let mtime = if is_dir {
-                tree.dir_stats
-                    .get(&nid)
-                    .map(|d| d.max_mtime)
-                    .unwrap_or(tree.mtimes[idx])
-            } else {
-                tree.mtimes[idx]
-            };
+            let mtime = tree.effective_mtime(nid);
+            let ctime = tree.effective_ctime(nid);
             let tier = classify_storage_tier(tiers, mtime, now_unix);
             let path = tree.resolve_path(nid);
             let path_str = path.to_string_lossy();
@@ -218,8 +213,9 @@ pub fn write_xlsx_report(
             ws.write_string(row, 3, category)?;
             ws.write_number_with_format(row, 4, log_b as f64, byte_fmts.for_bytes(log_b))?;
             ws.write_number_with_format(row, 5, alloc_b as f64, byte_fmts.for_bytes(alloc_b))?;
-            write_unix_mtime(ws, row, 6, mtime, &date_fmt)?;
-            ws.write_string(row, 7, path_str.as_ref())?;
+            write_unix_mtime(ws, row, 6, ctime, &date_fmt)?;
+            write_unix_mtime(ws, row, 7, mtime, &date_fmt)?;
+            ws.write_string(row, 8, path_str.as_ref())?;
 
             chunk_logical = chunk_logical.saturating_add(log_b);
             chunk_allocated = chunk_allocated.saturating_add(alloc_b);
@@ -273,12 +269,13 @@ pub fn write_xlsx_report(
                     .set_total_function(TableFunction::Sum),
                 TableColumn::new().set_header(headers[6]),
                 TableColumn::new().set_header(headers[7]),
+                TableColumn::new().set_header(headers[8]),
             ];
             let table = Table::new()
                 .set_columns(&cols)
                 .set_total_row(true)
                 .set_style(TableStyle::Medium9);
-            ws.add_table(0, 0, total_row, 7, &table)?;
+            ws.add_table(0, 0, total_row, 8, &table)?;
             // Ensure the total row cells display the dynamic grand-total unit (TB/GB/MB/KB/B)
             ws.set_cell_format(total_row, 1, &bold_int_fmt)?;
             ws.set_cell_format(total_row, 4, bold_byte_fmts.for_bytes(chunk_logical))?;
@@ -292,8 +289,9 @@ pub fn write_xlsx_report(
         ws.set_column_width(3, 20.0)?; // Category
         ws.set_column_width(4, 20.0)?; // Logical Size
         ws.set_column_width(5, 16.0)?; // On Disk
-        ws.set_column_width(6, 22.0)?; // Modified
-        ws.set_column_width(7, 72.0)?; // Full Path
+        ws.set_column_width(6, 22.0)?; // Created
+        ws.set_column_width(7, 22.0)?; // Modified
+        ws.set_column_width(8, 72.0)?; // Full Path
     }
 
     // ------------------------------------------------------------------------

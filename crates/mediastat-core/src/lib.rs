@@ -14,7 +14,7 @@ pub use arena::{
 pub use categories::{
     is_known_image_ext, is_known_video_ext, is_previewable_image_ext, FileCategory,
 };
-pub use filtering::{AgeComparison, CompiledFilters, FilterConfig, SizeComparison};
+pub use filtering::{AgeComparison, CompiledFilters, DateFilterField, FilterConfig, SizeComparison};
 pub use format::{
     age_color_for_palette, apply_saturation, blend_rgb, category_color_for_palette,
     classify_storage_tier, extension_color, extension_color_for_palette, format_bytes,

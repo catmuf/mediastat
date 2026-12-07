@@ -71,6 +71,7 @@ struct ExportRow {
     owner: String,
     logical_size_bytes: u64,
     allocated_size_bytes: u64,
+    ctime: String,
     mtime: String,
 }
 
@@ -94,7 +95,8 @@ fn build_row(tree: &ScanTree, nid: NodeId) -> ExportRow {
         owner: tree.owner(nid).to_string(),
         logical_size_bytes: tree.logical_sizes[idx],
         allocated_size_bytes: tree.allocated_sizes[idx],
-        mtime: format_timestamp(tree.mtimes[idx]),
+        ctime: format_timestamp(tree.effective_ctime(nid)),
+        mtime: format_timestamp(tree.effective_mtime(nid)),
     }
 }
 
