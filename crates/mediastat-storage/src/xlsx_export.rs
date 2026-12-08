@@ -10,8 +10,7 @@ use ahash::AHashMap;
 use anyhow::Result;
 use chrono::{DateTime, Local};
 use mediastat_core::{
-    classify_storage_tier, format_aspect_ratio, format_resolution, t, FileCategory, MediaKind,
-    NodeFlags, NodeId, ScanTree, StorageTierConfig,
+    classify_storage_tier, t, FileCategory, NodeFlags, NodeId, ScanTree, StorageTierConfig,
 };
 use rust_xlsxwriter::{
     Color, Format, FormatAlign, Table, TableColumn, TableFunction, TableStyle, Workbook, Worksheet,
@@ -105,15 +104,6 @@ pub fn write_xlsx_report(
         .set_align(FormatAlign::Right)
         .set_bold();
     let date_fmt = Format::new().set_num_format("yyyy-mm-dd hh:mm");
-    let dur_fmt = Format::new()
-        .set_num_format("[h]:mm:ss")
-        .set_align(FormatAlign::Right);
-    let fps_fmt = Format::new()
-        .set_num_format("0.00")
-        .set_align(FormatAlign::Right);
-    let mp_fmt = Format::new()
-        .set_num_format("0.00 \"MP\"")
-        .set_align(FormatAlign::Right);
     let center_fmt = Format::new().set_align(FormatAlign::Center);
     let section_title_fmt = Format::new()
         .set_bold()
@@ -142,15 +132,6 @@ pub fn write_xlsx_report(
     let mut unit_buckets: [(u64, u64, u64); 5] = [(0, 0, 0); 5];
     let mut tier_buckets: AHashMap<String, (u64, u64, u64)> = AHashMap::new();
 
-    // Detect whether any exported node carries probed video/image metadata
-    let has_any_video = valid_nodes
-        .iter()
-        .any(|nid| tree.media_meta.get(nid).is_some_and(|m| m.kind == MediaKind::Video));
-    let has_any_image = valid_nodes
-        .iter()
-        .any(|nid| tree.media_meta.get(nid).is_some_and(|m| m.kind == MediaKind::Image));
-    let has_any_media = has_any_video || has_any_image;
-
     // ------------------------------------------------------------------------
     // Sheet 1 (+ overflow sheets if > 1,048,570 rows): Files / Archivos
     // ------------------------------------------------------------------------
@@ -170,7 +151,7 @@ pub fn write_xlsx_report(
         ws.set_name(&sheet_name)?;
         ws.set_freeze_panes(1, 0)?;
 
-        let mut headers: Vec<&str> = vec![
+        let headers = [
             t("Nombre", "Name"),
             t("Tipo", "Type"),
             "Ext",
@@ -179,24 +160,8 @@ pub fn write_xlsx_report(
             t("En Disco", "On Disk"),
             t("Creado", "Created"),
             t("Modificado", "Modified"),
+            t("Ruta completa", "Full Path"),
         ];
-        if has_any_media {
-            headers.push(t("Resolución", "Resolution"));
-        }
-        if has_any_video {
-            headers.push(t("Duración", "Duration"));
-            headers.push("FPS");
-            headers.push(t("Bitrate (kbps)", "Bitrate (kbps)"));
-        }
-        if has_any_image {
-            headers.push("MP");
-            headers.push(t("Aspecto", "Aspect"));
-            headers.push(t("Cámara / EXIF", "Camera / EXIF"));
-        }
-        if has_any_media {
-            headers.push(t("Códec / Color", "Codec / Color"));
-        }
-        headers.push(t("Ruta completa", "Full Path"));
 
         for (c, h) in headers.iter().enumerate() {
             ws.write_string_with_format(0, c as u16, *h, &header_fmt)?;
@@ -250,51 +215,7 @@ pub fn write_xlsx_report(
             ws.write_number_with_format(row, 5, alloc_b as f64, byte_fmts.for_bytes(alloc_b))?;
             write_unix_mtime(ws, row, 6, ctime, &date_fmt)?;
             write_unix_mtime(ws, row, 7, mtime, &date_fmt)?;
-
-            let mut col = 8u16;
-            let meta = tree.media_meta.get(&nid);
-            if has_any_media {
-                if let Some(m) = meta.filter(|m| m.width > 0 && m.height > 0) {
-                    ws.write_string(
-                        row,
-                        col,
-                        format_resolution(m.width, m.height, m.kind == MediaKind::Video),
-                    )?;
-                }
-                col += 1;
-            }
-            if has_any_video {
-                if let Some(m) = meta {
-                    if let Some(dur) = m.duration_secs.filter(|&d| d > 0.0) {
-                        ws.write_number_with_format(row, col, dur / 86_400.0, &dur_fmt)?;
-                    }
-                    if let Some(fps) = m.fps.filter(|&f| f > 0.0) {
-                        ws.write_number_with_format(row, col + 1, fps as f64, &fps_fmt)?;
-                    }
-                    if let Some(kbps) = m.bitrate_kbps.filter(|&k| k > 0) {
-                        ws.write_number_with_format(row, col + 2, kbps as f64, &int_fmt)?;
-                    }
-                }
-                col += 3;
-            }
-            if has_any_image {
-                if let Some(m) = meta.filter(|m| m.kind == MediaKind::Image && m.width > 0 && m.height > 0)
-                {
-                    ws.write_number_with_format(row, col, m.megapixels(), &mp_fmt)?;
-                    ws.write_string(row, col + 1, format_aspect_ratio(m.width, m.height))?;
-                    if let Some(cam) = &m.camera_model {
-                        ws.write_string(row, col + 2, cam)?;
-                    }
-                }
-                col += 3;
-            }
-            if has_any_media {
-                if let Some(m) = meta.filter(|m| !m.codec_or_color.is_empty()) {
-                    ws.write_string(row, col, &m.codec_or_color)?;
-                }
-                col += 1;
-            }
-            ws.write_string(row, col, path_str.as_ref())?;
+            ws.write_string(row, 8, path_str.as_ref())?;
 
             chunk_logical = chunk_logical.saturating_add(log_b);
             chunk_allocated = chunk_allocated.saturating_add(alloc_b);
@@ -331,28 +252,30 @@ pub fn write_xlsx_report(
 
         if !chunk.is_empty() {
             let total_row = (chunk.len() + 1) as u32;
-            let last_col = (headers.len() - 1) as u16;
-            let mut cols: Vec<TableColumn> = Vec::with_capacity(headers.len());
-            for (ci, &h) in headers.iter().enumerate() {
-                let col = match ci {
-                    0 => TableColumn::new()
-                        .set_header(h)
-                        .set_total_label(t("Total", "Total")),
-                    1 => TableColumn::new()
-                        .set_header(h)
-                        .set_total_function(TableFunction::Count),
-                    4 | 5 => TableColumn::new()
-                        .set_header(h)
-                        .set_total_function(TableFunction::Sum),
-                    _ => TableColumn::new().set_header(h),
-                };
-                cols.push(col);
-            }
+            let cols = vec![
+                TableColumn::new()
+                    .set_header(headers[0])
+                    .set_total_label(t("Total", "Total")),
+                TableColumn::new()
+                    .set_header(headers[1])
+                    .set_total_function(TableFunction::Count),
+                TableColumn::new().set_header(headers[2]),
+                TableColumn::new().set_header(headers[3]),
+                TableColumn::new()
+                    .set_header(headers[4])
+                    .set_total_function(TableFunction::Sum),
+                TableColumn::new()
+                    .set_header(headers[5])
+                    .set_total_function(TableFunction::Sum),
+                TableColumn::new().set_header(headers[6]),
+                TableColumn::new().set_header(headers[7]),
+                TableColumn::new().set_header(headers[8]),
+            ];
             let table = Table::new()
                 .set_columns(&cols)
                 .set_total_row(true)
                 .set_style(TableStyle::Medium9);
-            ws.add_table(0, 0, total_row, last_col, &table)?;
+            ws.add_table(0, 0, total_row, 8, &table)?;
             // Ensure the total row cells display the dynamic grand-total unit (TB/GB/MB/KB/B)
             ws.set_cell_format(total_row, 1, &bold_int_fmt)?;
             ws.set_cell_format(total_row, 4, bold_byte_fmts.for_bytes(chunk_logical))?;
@@ -368,28 +291,7 @@ pub fn write_xlsx_report(
         ws.set_column_width(5, 16.0)?; // On Disk
         ws.set_column_width(6, 22.0)?; // Created
         ws.set_column_width(7, 22.0)?; // Modified
-        let mut wcol = 8u16;
-        if has_any_media {
-            ws.set_column_width(wcol, 20.0)?; // Resolution
-            wcol += 1;
-        }
-        if has_any_video {
-            ws.set_column_width(wcol, 13.0)?; // Duration
-            ws.set_column_width(wcol + 1, 10.0)?; // FPS
-            ws.set_column_width(wcol + 2, 16.0)?; // Bitrate (kbps)
-            wcol += 3;
-        }
-        if has_any_image {
-            ws.set_column_width(wcol, 11.0)?; // MP
-            ws.set_column_width(wcol + 1, 12.0)?; // Aspect
-            ws.set_column_width(wcol + 2, 22.0)?; // Camera / EXIF
-            wcol += 3;
-        }
-        if has_any_media {
-            ws.set_column_width(wcol, 16.0)?; // Codec / Color
-            wcol += 1;
-        }
-        ws.set_column_width(wcol, 72.0)?; // Full Path
+        ws.set_column_width(8, 72.0)?; // Full Path
     }
 
     // ------------------------------------------------------------------------

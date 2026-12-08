@@ -2,17 +2,15 @@ use ahash::AHashSet;
 use egui::{Modifiers, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{
-    format_aspect_ratio, format_bitrate_kbps, format_bytes, format_count, format_duration,
-    format_fps, format_megapixels, format_resolution, format_timestamp_opts,
-    is_previewable_image_ext, media_kind_for_extension, t, AppSettings, ExtensionInfo,
-    FileCategory, MediaKind, NodeFlags, NodeId, ScanTree, SizeMetric, TreemapOptions,
+    format_bytes, format_count, format_timestamp_opts, is_previewable_image_ext, t, AppSettings,
+    ExtensionInfo, FileCategory, NodeFlags, NodeId, ScanTree, SizeMetric, TreemapOptions,
 };
 use mediastat_scanner::{resolve_owner_single, resolve_to_unc_path};
 
 use crate::selection::{show_node_actions_menu, NodeAction, SelectionState};
 use crate::shell_actions::{
     open_terminal_at, open_with_default_app, reveal_in_explorer, show_windows_properties,
-    AsyncHashState, MediaProbeManager, ThumbnailLoader,
+    AsyncHashState, ThumbnailLoader,
 };
 use crate::theme::UiPalette;
 use crate::treemap::{draw_mini_cushion_rect, extension_display_color};
@@ -275,7 +273,6 @@ impl RightPanelState {
         tree: &ScanTree,
         selection: &mut SelectionState,
         thumb_loader: &mut ThumbnailLoader,
-        media_probe: &mut MediaProbeManager,
         settings: &AppSettings,
         read_only_locked: bool,
         float_ext: &mut bool,
@@ -355,7 +352,6 @@ impl RightPanelState {
                     tree,
                     selection,
                     thumb_loader,
-                    media_probe,
                     settings,
                     read_only_locked,
                 )
@@ -1923,7 +1919,6 @@ impl RightPanelState {
         tree: &ScanTree,
         selection: &mut SelectionState,
         thumb_loader: &mut ThumbnailLoader,
-        media_probe: &mut MediaProbeManager,
         settings: &AppSettings,
         read_only_locked: bool,
     ) -> Option<NodeAction> {
@@ -2307,113 +2302,6 @@ impl RightPanelState {
                     ));
                     ui.end_row();
                 });
-
-            // On-demand Video / Image Technical Metadata Card
-            if media_kind_for_extension(ext).is_some()
-                && !tree.win_attrs[nid.index()].contains(mediastat_core::WinAttrs::OFFLINE_CLOUD)
-            {
-                media_probe.enqueue_node(tree, nid);
-                ui.add_space(6.0);
-                ui.separator();
-                if let Some(m) = tree.media_meta.get(&nid) {
-                    let heading = match m.kind {
-                        MediaKind::Video => t("🎬 Metadatos de Vídeo", "🎬 Video Metadata"),
-                        MediaKind::Image => t("🖼 Metadatos de Imagen", "🖼 Image Metadata"),
-                    };
-                    ui.strong(RichText::new(heading).color(pal.info));
-                    ui.add_space(3.0);
-                    egui::Grid::new("media_inspect_grid")
-                        .num_columns(2)
-                        .spacing([12.0, 4.0])
-                        .show(ui, |ui| {
-                            if m.width > 0 && m.height > 0 {
-                                ui.strong(t("Resolución:", "Resolution:"));
-                                ui.label(format_resolution(
-                                    m.width,
-                                    m.height,
-                                    m.kind == MediaKind::Video,
-                                ));
-                                ui.end_row();
-                                ui.strong(t("Relación de aspecto:", "Aspect ratio:"));
-                                ui.label(format_aspect_ratio(m.width, m.height));
-                                ui.end_row();
-                            }
-                            if m.kind == MediaKind::Video {
-                                if let Some(dur) = m.duration_secs {
-                                    ui.strong(t("Duración:", "Duration:"));
-                                    ui.label(format_duration(dur));
-                                    ui.end_row();
-                                }
-                                if let Some(fps) = m.fps {
-                                    ui.strong(t("Fotogramas/s (FPS):", "Frame rate (FPS):"));
-                                    ui.label(format_fps(fps));
-                                    ui.end_row();
-                                }
-                                if let Some(kbps) = m.bitrate_kbps {
-                                    ui.strong("Bitrate:");
-                                    ui.label(format_bitrate_kbps(kbps));
-                                    ui.end_row();
-                                }
-                                if !m.codec_or_color.is_empty() {
-                                    ui.strong(t("Códec vídeo:", "Video codec:"));
-                                    ui.label(&m.codec_or_color);
-                                    ui.end_row();
-                                }
-                                if let Some(aud) = &m.audio_codec {
-                                    ui.strong(t("Códec audio:", "Audio codec:"));
-                                    ui.label(aud);
-                                    ui.end_row();
-                                }
-                            } else {
-                                if m.width > 0 && m.height > 0 {
-                                    ui.strong(t("Megapíxeles:", "Megapixels:"));
-                                    ui.label(format_megapixels(m.width, m.height));
-                                    ui.end_row();
-                                    let mp = m.megapixels();
-                                    if mp > 0.01 {
-                                        let kb_per_mp =
-                                            (tree.logical_sizes[nid.index()] as f64 / 1024.0) / mp;
-                                        ui.strong(t("Densidad:", "Density:"));
-                                        ui.label(format!("{kb_per_mp:.0} KB/MP"));
-                                        ui.end_row();
-                                    }
-                                }
-                                if !m.codec_or_color.is_empty() {
-                                    ui.strong(t("Color / Formato:", "Color / Format:"));
-                                    ui.label(&m.codec_or_color);
-                                    ui.end_row();
-                                }
-                                if let Some(dpi) = m.dpi {
-                                    ui.strong("DPI:");
-                                    ui.label(format!("{dpi} DPI"));
-                                    ui.end_row();
-                                }
-                                if let Some(cam) = &m.camera_model {
-                                    ui.strong(t("Cámara (EXIF):", "Camera (EXIF):"));
-                                    ui.label(cam);
-                                    ui.end_row();
-                                }
-                                if let Some(dt) = &m.date_taken {
-                                    ui.strong(t("Fecha captura (EXIF):", "Date taken (EXIF):"));
-                                    ui.label(dt);
-                                    ui.end_row();
-                                }
-                            }
-                        });
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(t(
-                                "Leyendo metadatos multimedia...",
-                                "Reading media metadata...",
-                            ))
-                            .small()
-                            .weak(),
-                        );
-                    });
-                }
-            }
 
             ui.add_space(8.0);
             ui.separator();
@@ -3485,7 +3373,6 @@ mod tests {
         let settings = AppSettings::default();
         let mut selection = SelectionState::default();
         let mut thumb = ThumbnailLoader::new(ctx.clone());
-        let mut media_probe = MediaProbeManager::new(ctx.clone());
         let mut panel = RightPanelState {
             active_tab: RightTab::Categories,
             ..Default::default()
@@ -3521,7 +3408,6 @@ mod tests {
                             &tree,
                             &mut selection,
                             &mut thumb,
-                            &mut media_probe,
                             &settings,
                             true,
                             &mut float_ext,

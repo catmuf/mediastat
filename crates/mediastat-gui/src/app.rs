@@ -33,8 +33,7 @@ use crate::shell_actions::{
     launch_windows_tool, move_item_to_folder, move_multiple_to_recycle_bin, open_appdata_dir,
     open_terminal_at, open_with_default_app, relaunch_as_administrator, remove_empty_subfolders,
     remove_motw, reveal_multiple_in_explorer, show_windows_properties, sparsify_file,
-    sync_folder_dates_to_newest, MediaProbeManager, NtfsCompressionAlg, ThumbnailLoader,
-    WindowsSysTool,
+    sync_folder_dates_to_newest, NtfsCompressionAlg, ThumbnailLoader, WindowsSysTool,
 };
 use crate::sunburst::{show_sunburst, VizAction};
 use crate::theme::{apply_visual_theme, setup_fonts, UiPalette};
@@ -49,7 +48,7 @@ use crate::views::largest_files::LargestFilesState;
 use crate::views::layout_popup::LayoutPopupState;
 use crate::views::options_dialog::{OptionsDialogState, OptionsTab};
 use crate::views::permissions_view::{OwnerResolveScope, PermissionsViewState, PermsAction};
-use crate::views::search_view::{SearchSortColumn, SearchViewState};
+use crate::views::search_view::SearchViewState;
 use crate::views::storage_analytics::show_storage_analytics;
 use crate::views::sysadmin_audit::SysAdminAuditState;
 use crate::views::target_selector::TargetSelectorState;
@@ -117,7 +116,6 @@ pub struct MediaStatApp {
     options_dialog: OptionsDialogState,
     layout_popup: LayoutPopupState,
     thumb_loader: ThumbnailLoader,
-    media_probe: MediaProbeManager,
     shortcuts_open: bool,
     about_open: bool,
 
@@ -189,7 +187,6 @@ impl MediaStatApp {
             options_dialog: OptionsDialogState::default(),
             layout_popup: LayoutPopupState::default(),
             thumb_loader: ThumbnailLoader::new(cc.egui_ctx.clone()),
-            media_probe: MediaProbeManager::new(cc.egui_ctx.clone()),
             shortcuts_open: false,
             about_open: false,
             export_open: false,
@@ -242,7 +239,6 @@ impl MediaStatApp {
         self.right_panel.clear_for_new_tree();
         self.right_panel.force_global_extensions = false;
         self.thumb_loader.clear();
-        self.media_probe.clear();
         self.recycle_bin_stats = query_recycle_bin();
     }
 
@@ -3764,11 +3760,9 @@ impl MediaStatApp {
                 let prev_search_gen = self.search_view.search_generation;
                 pending_node_action = self.search_view.show(
                     ui,
-                    ctx,
                     &self.tree,
                     &mut self.selection,
                     &mut self.settings,
-                    &mut self.media_probe,
                     self.read_only_locked,
                 );
                 if self.search_view.search_generation != prev_search_gen {
@@ -4502,7 +4496,6 @@ impl MediaStatApp {
             &self.tree,
             &mut self.selection,
             &mut self.thumb_loader,
-            &mut self.media_probe,
             &self.settings,
             self.read_only_locked,
             &mut float_ext,
@@ -4810,27 +4803,6 @@ impl eframe::App for MediaStatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.hover_status_text.clear();
         self.poll_background();
-        let (probed_n, batch_done) = self.media_probe.poll_into(&mut self.tree);
-        if batch_done || (probed_n > 0 && self.search_view.has_active_media_filters()) {
-            self.search_view
-                .refresh_search(&self.tree, &mut self.settings);
-        } else if probed_n > 0 {
-            self.search_view
-                .rebuild_media_facets(&self.tree, &self.settings);
-            if matches!(
-                self.search_view.sort_col,
-                SearchSortColumn::Resolution
-                    | SearchSortColumn::Duration
-                    | SearchSortColumn::Fps
-                    | SearchSortColumn::Bitrate
-                    | SearchSortColumn::Megapixels
-                    | SearchSortColumn::Aspect
-                    | SearchSortColumn::CameraExif
-                    | SearchSortColumn::CodecColor
-            ) {
-                self.search_view.resort_results(&self.tree);
-            }
-        }
         self.handle_shortcuts(ctx);
 
         // Invalidate Treemap immediately when the user resizes/maximizes/restores the window
@@ -4961,7 +4933,6 @@ impl eframe::App for MediaStatApp {
     }
 
     fn on_exit(&mut self) {
-        self.media_probe.cancel_batch();
         self.watcher_view.stop();
         let _ = self.settings.save();
     }
