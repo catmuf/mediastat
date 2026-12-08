@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossbeam_channel::{bounded, Receiver};
 use egui::{Color32, Pos2, RichText, Stroke, Ui};
@@ -118,8 +118,6 @@ pub struct MediaStatApp {
     layout_popup: LayoutPopupState,
     thumb_loader: ThumbnailLoader,
     media_probe: MediaProbeManager,
-    media_ui_dirty: bool,
-    last_media_ui_refresh: Instant,
     shortcuts_open: bool,
     about_open: bool,
 
@@ -144,16 +142,8 @@ pub struct MediaStatApp {
 
 pub fn main_window_title() -> &'static str {
     t(
-        concat!(
-            "MediaStat v",
-            env!("CARGO_PKG_VERSION"),
-            " — Analizador de Espacio en Disco estilo WinDirStat · Búsqueda Avanzada & SysAdmin"
-        ),
-        concat!(
-            "MediaStat v",
-            env!("CARGO_PKG_VERSION"),
-            " — WinDirStat-Style Disk Space Analyzer · Advanced Search & SysAdmin"
-        ),
+        "MediaStat v0.3 — Analizador de Espacio en Disco estilo WinDirStat · Búsqueda Avanzada & SysAdmin",
+        "MediaStat v0.3 — WinDirStat-Style Disk Space Analyzer · Advanced Search & SysAdmin",
     )
 }
 
@@ -200,8 +190,6 @@ impl MediaStatApp {
             layout_popup: LayoutPopupState::default(),
             thumb_loader: ThumbnailLoader::new(cc.egui_ctx.clone()),
             media_probe: MediaProbeManager::new(cc.egui_ctx.clone()),
-            media_ui_dirty: false,
-            last_media_ui_refresh: Instant::now(),
             shortcuts_open: false,
             about_open: false,
             export_open: false,
@@ -2316,10 +2304,7 @@ impl MediaStatApp {
                         ui.close_menu();
                     }
                     if ui
-                        .button(t(
-                            concat!("ℹ Acerca de MediaStat v", env!("CARGO_PKG_VERSION")),
-                            concat!("ℹ About MediaStat v", env!("CARGO_PKG_VERSION")),
-                        ))
+                        .button(t("ℹ Acerca de MediaStat v0.3", "ℹ About MediaStat v0.3"))
                         .clicked()
                     {
                         self.about_open = true;
@@ -3571,16 +3556,8 @@ impl MediaStatApp {
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(ui.available_width().min(660.0));
                     ui.heading(t(
-                        concat!(
-                            "MediaStat v",
-                            env!("CARGO_PKG_VERSION"),
-                            " — Analizador de Espacio en Disco estilo WinDirStat"
-                        ),
-                        concat!(
-                            "MediaStat v",
-                            env!("CARGO_PKG_VERSION"),
-                            " — WinDirStat-Style Disk Space Analyzer"
-                        ),
+                        "MediaStat v0.3 — Analizador de Espacio en Disco estilo WinDirStat",
+                        "MediaStat v0.3 — WinDirStat-Style Disk Space Analyzer",
                     ));
                     ui.add_space(8.0);
                     ui.add(
@@ -4479,10 +4456,7 @@ impl MediaStatApp {
                 ctx,
                 NativeWindowConfig {
                     id: "about_modal_window",
-                    title: t(
-                        concat!("Acerca de MediaStat v", env!("CARGO_PKG_VERSION")),
-                        concat!("About MediaStat v", env!("CARGO_PKG_VERSION")),
-                    ),
+                    title: t("Acerca de MediaStat v0.3", "About MediaStat v0.3"),
                     default_size: [520.0, 185.0],
                     min_size: [400.0, 150.0],
                     resizable: true,
@@ -4490,7 +4464,7 @@ impl MediaStatApp {
                 },
                 &mut open,
                 |_vp_ctx, ui, _close_now| {
-                    ui.heading(concat!("MediaStat v", env!("CARGO_PKG_VERSION")));
+                    ui.heading("MediaStat v0.3");
                     ui.label(t(
                         "Analizador de espacio en disco estilo WinDirStat (NtQueryDirectoryFile / NTFS $MFT multihilo, Hardlinks NTFS, Cushion 3D exacto con 18 colores + XYSlider, 12 layouts, ventanas libres) + Búsqueda Avanzada por categorías/extensiones + SysAdmin.",
                         "WinDirStat-style disk space analyzer (multi-threaded NtQueryDirectoryFile / NTFS $MFT, NTFS Hardlinks, exact 18-color 3D Cushion + XYSlider, 12 layouts, free OS windows) + Advanced Search by categories/extensions + SysAdmin.",
@@ -4837,34 +4811,24 @@ impl eframe::App for MediaStatApp {
         self.hover_status_text.clear();
         self.poll_background();
         let (probed_n, batch_done) = self.media_probe.poll_into(&mut self.tree);
-        if probed_n > 0 {
-            self.media_ui_dirty = true;
-        }
-        let batch_running = self.media_probe.is_batch_active();
-        let throttle_elapsed =
-            self.last_media_ui_refresh.elapsed() >= Duration::from_millis(350);
-        if batch_done || (self.media_ui_dirty && (!batch_running || throttle_elapsed)) {
-            self.media_ui_dirty = false;
-            self.last_media_ui_refresh = Instant::now();
-            if batch_done || self.search_view.has_active_media_filters() {
-                self.search_view
-                    .refresh_search(&self.tree, &mut self.settings);
-            } else {
-                self.search_view
-                    .rebuild_media_facets(&self.tree, &self.settings);
-                if matches!(
-                    self.search_view.sort_col,
-                    SearchSortColumn::Resolution
-                        | SearchSortColumn::Duration
-                        | SearchSortColumn::Fps
-                        | SearchSortColumn::Bitrate
-                        | SearchSortColumn::Megapixels
-                        | SearchSortColumn::Aspect
-                        | SearchSortColumn::CameraExif
-                        | SearchSortColumn::CodecColor
-                ) {
-                    self.search_view.resort_results(&self.tree);
-                }
+        if batch_done || (probed_n > 0 && self.search_view.has_active_media_filters()) {
+            self.search_view
+                .refresh_search(&self.tree, &mut self.settings);
+        } else if probed_n > 0 {
+            self.search_view
+                .rebuild_media_facets(&self.tree, &self.settings);
+            if matches!(
+                self.search_view.sort_col,
+                SearchSortColumn::Resolution
+                    | SearchSortColumn::Duration
+                    | SearchSortColumn::Fps
+                    | SearchSortColumn::Bitrate
+                    | SearchSortColumn::Megapixels
+                    | SearchSortColumn::Aspect
+                    | SearchSortColumn::CameraExif
+                    | SearchSortColumn::CodecColor
+            ) {
+                self.search_view.resort_results(&self.tree);
             }
         }
         self.handle_shortcuts(ctx);

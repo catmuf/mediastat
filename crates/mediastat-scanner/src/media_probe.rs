@@ -3,17 +3,14 @@
 //! Design goals:
 //! - **Zero impact on initial disk scans** (invoked strictly on demand for Search / Inspector / Export).
 //! - **Anti-cloud-hydration**: skips `OFFLINE_CLOUD` placeholders without opening them.
-//! - **Single-syscall image header reads** (1 open + 1 read into a reusable thread-local 32 KiB
-//!   buffer, zero per-file heap allocations, zero pixel decoding) for JPEG (SOF + JFIF + EXIF),
-//!   PNG (IHDR + pHYs), BMP, GIF, WebP (VP8/VP8L/VP8X), TIFF/RAW, PSD, SVG, and HEIC/AVIF.
-//! - **Optimized video container parsers**: MP4/MOV/M4V/3GP (16 KiB prefetch + direct single-seek
-//!   to EOF `moov` + selective streaming traversal skipping large `stco`/`co64`/`stsz` tables),
-//!   MKV/WebM (EBML, 64 KiB initial read), AVI (RIFF), plus optional `ffprobe` fallback for exotic
-//!   formats (`.mxf`, `.mts`, `.wmv`, `.mpg`).
+//! - **Header-only reads** (typically 4–128 KiB via `Seek`, never decoding video frames or image pixels),
+//!   making probing fast even over NAS / SMB network shares.
+//! - **100% native pure-Rust container parsers** for MP4/MOV/M4V/3GP (ISO BMFF), MKV/WebM (EBML),
+//!   AVI (RIFF), PNG/JPEG/BMP/WebP/GIF/TIFF/TGA (`image` crate header decoder), EXIF/DPI, PSD,
+//!   SVG, and HEIC/AVIF (`ispe`), plus optional `ffprobe` fallback for exotic formats (`.mxf`, `.mts`, `.wmv`, `.mpg`).
 
-use std::cell::RefCell;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -21,41 +18,10 @@ use std::sync::OnceLock;
 use image::{ColorType, ImageDecoder, ImageReader};
 use mediastat_core::{media_kind_for_extension, MediaKind, MediaMeta};
 
-const FAST_IMAGE_BUF_BYTES: usize = 32 * 1024;
-const MAX_IMAGE_EXTENDED_BYTES: usize = 256 * 1024;
-const MP4_PREFETCH_BYTES: usize = 16 * 1024;
-const MP4_INMEM_MOOV_MAX_BYTES: u64 = 2 * 1024 * 1024;
-const MP4_SELECTIVE_MOOV_MAX_BYTES: u64 = 64 * 1024 * 1024;
-const MKV_INITIAL_READ_BYTES: usize = 64 * 1024;
+const MAX_MOOV_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_MKV_HEADER_BYTES: usize = 256 * 1024;
 const MAX_AVI_HEADER_BYTES: usize = 64 * 1024;
-
-thread_local! {
-    /// Per-worker reusable read buffer to avoid per-file heap allocations across large batches.
-    static SCRATCH_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(64 * 1024));
-}
-
-/// Read up to `target` bytes from `file` into `buf[start..start + target]`, avoiding a trailing
-/// EOF syscall when the caller already knows the bounded read size.
-fn read_up_to_at(file: &mut File, buf: &mut Vec<u8>, start: usize, target: usize) -> std::io::Result<usize> {
-    if target == 0 {
-        return Ok(0);
-    }
-    let needed_len = start.saturating_add(target);
-    if buf.len() < needed_len {
-        buf.resize(needed_len, 0);
-    }
-    let mut got = 0usize;
-    while got < target {
-        match file.read(&mut buf[start + got..start + target]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(got)
-}
+const MAX_EXIF_SCAN_BYTES: usize = 128 * 1024;
 
 /// Probe technical metadata for a single video or image file.
 /// Returns `None` for non-media files, cloud-offline placeholders, or unreadable/unsupported files.
@@ -71,7 +37,7 @@ pub fn probe_media_file(
     let kind = media_kind_for_extension(ext_lower)?;
     match kind {
         MediaKind::Video => probe_video(path, ext_lower, file_size),
-        MediaKind::Image => probe_image(path, ext_lower, file_size),
+        MediaKind::Image => probe_image(path, ext_lower),
     }
 }
 
@@ -88,69 +54,20 @@ fn probe_video(path: &Path, ext_lower: &str, file_size: u64) -> Option<MediaMeta
     probe_via_ffprobe(path, MediaKind::Video, file_size)
 }
 
-fn probe_image(path: &Path, ext_lower: &str, file_size: u64) -> Option<MediaMeta> {
-    let mut f = File::open(path).ok()?;
-    let initial_target = (file_size as usize).min(FAST_IMAGE_BUF_BYTES);
-
-    // Fast path: 1 open + 1 read into thread-local 32 KiB scratch buffer (zero extra syscalls)
-    let fast_res = SCRATCH_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        let mut n = read_up_to_at(&mut f, &mut buf, 0, initial_target).ok()?;
-        if n == 0 {
-            return None;
-        }
-
-        // 1. Format-specific zero-alloc parsers directly over the prefetched buffer
-        match ext_lower {
-            "psd" | "psb" => return parse_psd_bytes(&buf[..n]),
-            "svg" => return parse_svg_bytes(&buf[..n]),
-            "heic" | "heif" | "hif" | "heics" | "avif" | "avifs" | "cr3" => {
-                if let Some(m) = parse_isobmff_image_bytes(&buf[..n], ext_lower) {
-                    return Some(m);
-                }
-                // Some HEIC/AVIF files place `ispe` slightly past 32 KiB
-                let ext_target = (file_size as usize).min(64 * 1024);
-                if n < ext_target {
-                    if let Ok(extra) = read_up_to_at(&mut f, &mut buf, n, ext_target - n) {
-                        n += extra;
-                        if let Some(m) = parse_isobmff_image_bytes(&buf[..n], ext_lower) {
-                            return Some(m);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        // 2. Magic-byte dispatch (handles mismatched extensions too, e.g. JPEG saved as .png)
-        if let Some(m) = parse_image_from_header_buf(&buf[..n], ext_lower) {
-            return Some(m);
-        }
-
-        // 3. JPEG with large APP1/EXIF or ICC profile (>32 KiB before SOF marker):
-        // extend the read on the SAME File handle (no second open!).
-        if n >= 2 && buf[0] == 0xFF && buf[1] == 0xD8 {
-            let ext_target = (file_size as usize).min(MAX_IMAGE_EXTENDED_BYTES);
-            if n < ext_target {
-                if let Ok(extra) = read_up_to_at(&mut f, &mut buf, n, ext_target - n) {
-                    n += extra;
-                    if let Some(m) = parse_jpeg_fast(&buf[..n]) {
-                        return Some(m);
-                    }
-                }
+fn probe_image(path: &Path, ext_lower: &str) -> Option<MediaMeta> {
+    match ext_lower {
+        "psd" | "psb" => return probe_psd(path),
+        "svg" => return probe_svg(path),
+        "heic" | "heif" | "hif" | "heics" | "avif" | "avifs" | "cr3" => {
+            if let Some(m) = probe_isobmff_image(path, ext_lower) {
+                return Some(m);
             }
         }
-
-        None
-    });
-
-    if fast_res.is_some() {
-        return fast_res;
+        _ => {}
     }
 
-    // 4. Fallback via `image` crate header-only decoder reusing the ALREADY OPEN File handle
-    if f.seek(SeekFrom::Start(0)).is_ok() {
-        let reader = ImageReader::new(BufReader::new(&mut f));
+    // Standard raster formats via `image` crate header-only decoder (zero pixel decoding!)
+    if let Ok(reader) = ImageReader::open(path) {
         if let Ok(guessed) = reader.with_guessed_format() {
             if let Ok(decoder) = guessed.into_decoder() {
                 let (mut width, mut height) = decoder.dimensions();
@@ -165,11 +82,7 @@ fn probe_image(path: &Path, ext_lower: &str, file_size: u64) -> Option<MediaMeta
                     "jpg" | "jpeg" | "jpe" | "jfif" | "jif" | "tif" | "tiff" | "dng" | "cr2"
                         | "nef" | "arw" | "orf" | "rw2" | "pef"
                 ) {
-                    if let Some(exif) = SCRATCH_BUF.with(|cell| {
-                        let buf = cell.borrow();
-                        let avail = buf.len().min(file_size as usize).min(MAX_IMAGE_EXTENDED_BYTES);
-                        parse_exif_bytes(&buf[..avail])
-                    }) {
+                    if let Some(exif) = parse_exif_from_file(path) {
                         if matches!(exif.orientation, Some(5..=8)) {
                             std::mem::swap(&mut width, &mut height);
                         }
@@ -177,6 +90,8 @@ fn probe_image(path: &Path, ext_lower: &str, file_size: u64) -> Option<MediaMeta
                         camera_model = exif.camera_model;
                         date_taken = exif.date_taken;
                     }
+                } else if ext_lower == "png" || ext_lower == "apng" {
+                    dpi = parse_png_dpi(path);
                 }
 
                 return Some(MediaMeta {
@@ -197,403 +112,30 @@ fn probe_image(path: &Path, ext_lower: &str, file_size: u64) -> Option<MediaMeta
         }
     }
 
+    // Fallback for TIFF-based Camera RAWs (CR2, NEF, ARW, DNG, ORF, RW2, PEF, SRW...)
+    if let Some(exif) = parse_exif_from_file(path) {
+        if let (Some(mut w), Some(mut h)) = (exif.width, exif.height) {
+            if matches!(exif.orientation, Some(5..=8)) {
+                std::mem::swap(&mut w, &mut h);
+            }
+            return Some(MediaMeta {
+                kind: MediaKind::Image,
+                width: w,
+                height: h,
+                duration_secs: None,
+                fps: None,
+                bitrate_kbps: None,
+                codec_or_color: format!("RAW ({})", ext_lower.to_ascii_uppercase()),
+                audio_codec: None,
+                bit_depth: exif.bit_depth,
+                dpi: exif.dpi,
+                camera_model: exif.camera_model,
+                date_taken: exif.date_taken,
+            });
+        }
+    }
+
     None
-}
-
-/// Dispatch fast single-read pure-Rust image header parsers by magic signature.
-fn parse_image_from_header_buf(buf: &[u8], ext_lower: &str) -> Option<MediaMeta> {
-    if buf.len() < 8 {
-        return None;
-    }
-    // JPEG (FF D8)
-    if buf[0] == 0xFF && buf[1] == 0xD8 {
-        return parse_jpeg_fast(buf);
-    }
-    // PNG (\x89PNG\r\n\x1a\n)
-    if &buf[0..8] == b"\x89PNG\r\n\x1a\n" {
-        return parse_png_fast(buf);
-    }
-    // WebP (RIFF....WEBP)
-    if buf.len() >= 16 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
-        return parse_webp_fast(buf);
-    }
-    // GIF (GIF87a / GIF89a)
-    if buf.len() >= 10 && (&buf[0..6] == b"GIF87a" || &buf[0..6] == b"GIF89a") {
-        return parse_gif_fast(buf);
-    }
-    // BMP (BM)
-    if buf.len() >= 26 && &buf[0..2] == b"BM" {
-        return parse_bmp_fast(buf);
-    }
-    // PSD / PSB (8BPS)
-    if buf.len() >= 26 && &buf[0..4] == b"8BPS" {
-        return parse_psd_bytes(buf);
-    }
-    // TIFF / Camera RAW (II*\0 or MM\0*)
-    if (buf[0] == b'I' && buf[1] == b'I' && buf[2] == 42 && buf[3] == 0)
-        || (buf[0] == b'M' && buf[1] == b'M' && buf[2] == 0 && buf[3] == 42)
-    {
-        return parse_tiff_image_fast(buf, ext_lower);
-    }
-    None
-}
-
-/// Single-pass JPEG parser extracting SOF dimensions, bit depth, color space, JFIF DPI, and EXIF
-/// (camera model, date taken, orientation, DPI) from one prefetched buffer.
-fn parse_jpeg_fast(buf: &[u8]) -> Option<MediaMeta> {
-    if buf.len() < 4 || buf[0] != 0xFF || buf[1] != 0xD8 {
-        return None;
-    }
-
-    let mut width: u32 = 0;
-    let mut height: u32 = 0;
-    let mut precision: u8 = 8;
-    let mut components: u8 = 3;
-    let mut found_sof = false;
-    let mut jfif_dpi: Option<u32> = None;
-    let mut exif_data: Option<ExifHeaderData> = None;
-
-    let mut pos = 2usize;
-    while pos + 2 <= buf.len() {
-        if buf[pos] != 0xFF {
-            // Unexpected non-marker byte before SOF
-            break;
-        }
-        while pos < buf.len() && buf[pos] == 0xFF {
-            pos += 1;
-        }
-        if pos >= buf.len() {
-            break;
-        }
-        let marker = buf[pos];
-        pos += 1;
-
-        // Standalone markers without length field
-        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
-            continue;
-        }
-        // Start of Scan (0xDA) or End of Image (0xD9)
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-
-        if pos + 2 > buf.len() {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
-        if seg_len < 2 || pos + seg_len > buf.len() {
-            // Segment truncated by buffer boundary (caller can extend buffer up to 256 KiB)
-            break;
-        }
-        let payload = &buf[pos + 2..pos + seg_len];
-
-        match marker {
-            // APP0 JFIF
-            0xE0 if jfif_dpi.is_none() && payload.len() >= 12 && &payload[..5] == b"JFIF\0" => {
-                let units = payload[7];
-                let x_den = u16::from_be_bytes([payload[8], payload[9]]) as u32;
-                if units == 1 && x_den > 0 {
-                    jfif_dpi = Some(x_den);
-                } else if units == 2 && x_den > 0 {
-                    jfif_dpi = Some(((x_den as f64) * 2.54).round() as u32);
-                }
-            }
-            // APP1 EXIF
-            0xE1 if exif_data.is_none() && payload.len() > 14 && &payload[..6] == b"Exif\0\0" => {
-                exif_data = parse_tiff_ifd(&payload[6..]);
-            }
-            // Start Of Frame markers (baseline, extended, progressive, lossless)
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF if payload.len() >= 6 => {
-                precision = payload[0];
-                height = u16::from_be_bytes([payload[1], payload[2]]) as u32;
-                width = u16::from_be_bytes([payload[3], payload[4]]) as u32;
-                components = payload[5];
-                found_sof = width > 0 && height > 0;
-                if found_sof {
-                    break;
-                }
-            }
-            _ => {}
-        }
-
-        pos += seg_len;
-    }
-
-    if !found_sof {
-        return None;
-    }
-
-    let mut dpi = jfif_dpi;
-    let mut camera_model = None;
-    let mut date_taken = None;
-    if let Some(exif) = exif_data {
-        if matches!(exif.orientation, Some(5..=8)) {
-            std::mem::swap(&mut width, &mut height);
-        }
-        if exif.dpi.is_some() {
-            dpi = exif.dpi;
-        }
-        camera_model = exif.camera_model;
-        date_taken = exif.date_taken;
-    }
-
-    let codec_or_color = match components {
-        1 => format!("Gray {precision}b"),
-        3 => format!("RGB {precision}b"),
-        4 => format!("CMYK {precision}b"),
-        _ => format!("JPEG {precision}b"),
-    };
-
-    Some(MediaMeta {
-        kind: MediaKind::Image,
-        width,
-        height,
-        duration_secs: None,
-        fps: None,
-        bitrate_kbps: None,
-        codec_or_color,
-        audio_codec: None,
-        bit_depth: Some(precision),
-        dpi,
-        camera_model,
-        date_taken,
-    })
-}
-
-/// Single-pass PNG parser reading `IHDR` (dimensions, bit depth, color type) and `pHYs` (DPI).
-fn parse_png_fast(buf: &[u8]) -> Option<MediaMeta> {
-    // 8B signature + 4B len + 4B "IHDR" + 13B IHDR body + 4B CRC = 33B minimum
-    if buf.len() < 33 || &buf[0..8] != b"\x89PNG\r\n\x1a\n" || &buf[12..16] != b"IHDR" {
-        return None;
-    }
-    let width = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
-    let height = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let bit_depth = buf[24];
-    let color_type = buf[25];
-    let effective_bits = bit_depth.max(1);
-    let codec_or_color = match color_type {
-        0 => format!("Gray {effective_bits}b"),
-        2 => format!("RGB {effective_bits}b"),
-        3 => "RGB 8b".to_string(), // Indexed palette
-        4 => format!("GrayA {effective_bits}b"),
-        6 => format!("RGBA {effective_bits}b"),
-        _ => format!("PNG {effective_bits}b"),
-    };
-
-    // Scan ancillary chunks before IDAT for `pHYs` DPI
-    let mut dpi = None;
-    let mut pos = 8usize;
-    while pos + 12 <= buf.len() {
-        let len = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
-        let cc = &buf[pos + 4..pos + 8];
-        if cc == b"IDAT" || cc == b"IEND" {
-            break;
-        }
-        if cc == b"pHYs" && len == 9 && pos + 8 + 9 <= buf.len() {
-            let ppu_x = u32::from_be_bytes([
-                buf[pos + 8],
-                buf[pos + 9],
-                buf[pos + 10],
-                buf[pos + 11],
-            ]);
-            let unit = buf[pos + 16];
-            if unit == 1 && ppu_x > 0 {
-                dpi = Some(((ppu_x as f64) * 0.0254).round() as u32);
-            }
-            break;
-        }
-        let next = pos.saturating_add(12).saturating_add(len);
-        if next <= pos {
-            break;
-        }
-        pos = next;
-    }
-
-    Some(MediaMeta {
-        kind: MediaKind::Image,
-        width,
-        height,
-        duration_secs: None,
-        fps: None,
-        bitrate_kbps: None,
-        codec_or_color,
-        audio_codec: None,
-        bit_depth: Some(if color_type == 3 { 8 } else { effective_bits }),
-        dpi,
-        camera_model: None,
-        date_taken: None,
-    })
-}
-
-/// Fast WebP header parser supporting VP8 (lossy), VP8L (lossless), and VP8X (extended).
-fn parse_webp_fast(buf: &[u8]) -> Option<MediaMeta> {
-    if buf.len() < 30 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"WEBP" {
-        return None;
-    }
-    let chunk = &buf[12..16];
-    let payload = &buf[20..];
-    let (width, height, has_alpha) = match chunk {
-        b"VP8 " if payload.len() >= 10 && payload[3] == 0x9D && payload[4] == 0x01 && payload[5] == 0x2A => {
-            let w = (u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF) as u32;
-            let h = (u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF) as u32;
-            (w, h, false)
-        }
-        b"VP8L" if payload.len() >= 5 && payload[0] == 0x2F => {
-            let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
-            let w = (bits & 0x3FFF) + 1;
-            let h = ((bits >> 14) & 0x3FFF) + 1;
-            let alpha = ((bits >> 28) & 1) != 0;
-            (w, h, alpha)
-        }
-        b"VP8X" if payload.len() >= 10 => {
-            let alpha = (payload[0] & 0x10) != 0;
-            let w = 1 + (payload[4] as u32 | ((payload[5] as u32) << 8) | ((payload[6] as u32) << 16));
-            let h = 1 + (payload[7] as u32 | ((payload[8] as u32) << 8) | ((payload[9] as u32) << 16));
-            (w, h, alpha)
-        }
-        _ => return None,
-    };
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some(MediaMeta {
-        kind: MediaKind::Image,
-        width,
-        height,
-        duration_secs: None,
-        fps: None,
-        bitrate_kbps: None,
-        codec_or_color: if has_alpha { "RGBA 8b".into() } else { "RGB 8b".into() },
-        audio_codec: None,
-        bit_depth: Some(8),
-        dpi: None,
-        camera_model: None,
-        date_taken: None,
-    })
-}
-
-/// Fast GIF87a / GIF89a header parser (10 bytes).
-fn parse_gif_fast(buf: &[u8]) -> Option<MediaMeta> {
-    if buf.len() < 10 {
-        return None;
-    }
-    let width = u16::from_le_bytes([buf[6], buf[7]]) as u32;
-    let height = u16::from_le_bytes([buf[8], buf[9]]) as u32;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some(MediaMeta {
-        kind: MediaKind::Image,
-        width,
-        height,
-        duration_secs: None,
-        fps: None,
-        bitrate_kbps: None,
-        codec_or_color: "RGBA 8b".into(),
-        audio_codec: None,
-        bit_depth: Some(8),
-        dpi: None,
-        camera_model: None,
-        date_taken: None,
-    })
-}
-
-/// Fast BMP header parser (BITMAPCOREHEADER and BITMAPINFOHEADER/V4/V5).
-fn parse_bmp_fast(buf: &[u8]) -> Option<MediaMeta> {
-    if buf.len() < 26 || &buf[0..2] != b"BM" {
-        return None;
-    }
-    let dib_size = u32::from_le_bytes([buf[14], buf[15], buf[16], buf[17]]);
-    let (width, height, bpp, dpi) = if dib_size == 12 {
-        let w = u16::from_le_bytes([buf[18], buf[19]]) as u32;
-        let h = u16::from_le_bytes([buf[20], buf[21]]) as u32;
-        let bpp = u16::from_le_bytes([buf[24], buf[25]]);
-        (w, h, bpp, None)
-    } else if dib_size >= 40 && buf.len() >= 30 {
-        let w = i32::from_le_bytes([buf[18], buf[19], buf[20], buf[21]]).unsigned_abs();
-        let h = i32::from_le_bytes([buf[22], buf[23], buf[24], buf[25]]).unsigned_abs();
-        let bpp = u16::from_le_bytes([buf[28], buf[29]]);
-        let dpi = if buf.len() >= 42 {
-            let ppm = i32::from_le_bytes([buf[38], buf[39], buf[40], buf[41]]);
-            if ppm > 0 {
-                Some(((ppm as f64) * 0.0254).round() as u32)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        (w, h, bpp, dpi)
-    } else {
-        return None;
-    };
-
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let (codec_or_color, bit_depth) = match bpp {
-        32 => ("RGBA 8b".into(), 8),
-        24 => ("RGB 8b".into(), 8),
-        16 => ("RGB 5b".into(), 5),
-        8 => ("Gray 8b".into(), 8),
-        _ => (format!("BMP {bpp}b"), 8),
-    };
-    Some(MediaMeta {
-        kind: MediaKind::Image,
-        width,
-        height,
-        duration_secs: None,
-        fps: None,
-        bitrate_kbps: None,
-        codec_or_color,
-        audio_codec: None,
-        bit_depth: Some(bit_depth),
-        dpi,
-        camera_model: None,
-        date_taken: None,
-    })
-}
-
-/// Fast TIFF & TIFF-based Camera RAW parser directly over the prefetched buffer.
-fn parse_tiff_image_fast(buf: &[u8], ext_lower: &str) -> Option<MediaMeta> {
-    let exif = parse_tiff_ifd(buf)?;
-    let (mut width, mut height) = (exif.width?, exif.height?);
-    if width == 0 || height == 0 {
-        return None;
-    }
-    if matches!(exif.orientation, Some(5..=8)) {
-        std::mem::swap(&mut width, &mut height);
-    }
-    let is_raw_ext = !matches!(ext_lower, "tif" | "tiff");
-    let bits = exif.bit_depth.unwrap_or(8);
-    let codec_or_color = if is_raw_ext {
-        format!("RAW ({})", ext_lower.to_ascii_uppercase())
-    } else {
-        match exif.samples_per_pixel.unwrap_or(3) {
-            1 => format!("Gray {bits}b"),
-            2 => format!("GrayA {bits}b"),
-            3 => format!("RGB {bits}b"),
-            4 => format!("RGBA {bits}b"),
-            n => format!("TIFF {bits}b ({n}ch)"),
-        }
-    };
-    Some(MediaMeta {
-        kind: MediaKind::Image,
-        width,
-        height,
-        duration_secs: None,
-        fps: None,
-        bitrate_kbps: None,
-        codec_or_color,
-        audio_codec: None,
-        bit_depth: Some(bits),
-        dpi: exif.dpi,
-        camera_model: exif.camera_model,
-        date_taken: exif.date_taken,
-    })
 }
 
 fn describe_color_type(ct: ColorType) -> (String, u8) {
@@ -618,418 +160,53 @@ fn describe_color_type(ct: ColorType) -> (String, u8) {
 
 fn probe_mp4_mov(path: &Path, file_size: u64) -> Option<MediaMeta> {
     let mut f = File::open(path).ok()?;
-    let prefetch_target = (file_size as usize).min(MP4_PREFETCH_BYTES);
+    let mut pos: u64 = 0;
+    let mut moov_buf: Option<Vec<u8>> = None;
 
-    // Step 1: Prefetch first 16 KiB in 1 read to skip `ftyp`/`free`/`wide` in RAM
-    // (and parse small faststart `moov` boxes in 0 extra syscalls!).
-    enum MoovPlan {
-        Parsed(Option<MediaMeta>),
-        ReadRemainder {
-            prefix_end_in_scratch: usize,
-            moov_start_in_scratch: usize,
-            payload_len: usize,
-        },
-        StreamAt {
-            payload_start: u64,
-            payload_end: u64,
-        },
-        SeekTo(u64),
-        NotFound,
-    }
-
-    let plan = SCRATCH_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        let n = match read_up_to_at(&mut f, &mut buf, 0, prefetch_target) {
-            Ok(n) if n >= 8 => n,
-            _ => return MoovPlan::NotFound,
-        };
-        let mut pos: u64 = 0;
-        for _ in 0..128 {
-            if pos + 8 > file_size {
-                return MoovPlan::NotFound;
-            }
-            if pos as usize + 8 > n {
-                return MoovPlan::SeekTo(pos);
-            }
-            let p = pos as usize;
-            let size32 = u32::from_be_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]]) as u64;
-            let fourcc = [buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7]];
-            let (box_size, header_len) = if size32 == 1 {
-                if p + 16 > n {
-                    return MoovPlan::SeekTo(pos);
-                }
-                let sz64 = u64::from_be_bytes([
-                    buf[p + 8],
-                    buf[p + 9],
-                    buf[p + 10],
-                    buf[p + 11],
-                    buf[p + 12],
-                    buf[p + 13],
-                    buf[p + 14],
-                    buf[p + 15],
-                ]);
-                (sz64, 16u64)
-            } else if size32 == 0 {
-                (file_size.saturating_sub(pos), 8u64)
-            } else {
-                (size32, 8u64)
-            };
-            if box_size < header_len {
-                return MoovPlan::NotFound;
-            }
-            if &fourcc == b"moov" {
-                let payload_len = box_size - header_len;
-                let payload_start = pos + header_len;
-                let payload_end = pos.saturating_add(box_size).min(file_size);
-                if payload_len == 0 || payload_len > MP4_SELECTIVE_MOOV_MAX_BYTES {
-                    return MoovPlan::NotFound;
-                }
-                if payload_end <= n as u64 {
-                    return MoovPlan::Parsed(parse_mp4_moov(
-                        &buf[payload_start as usize..payload_end as usize],
-                        file_size,
-                    ));
-                }
-                if payload_len <= MP4_INMEM_MOOV_MAX_BYTES {
-                    return MoovPlan::ReadRemainder {
-                        prefix_end_in_scratch: n,
-                        moov_start_in_scratch: payload_start as usize,
-                        payload_len: payload_len as usize,
-                    };
-                }
-                return MoovPlan::StreamAt {
-                    payload_start,
-                    payload_end,
-                };
-            }
-            pos = pos.saturating_add(box_size);
-        }
-        MoovPlan::NotFound
-    });
-
-    match plan {
-        MoovPlan::Parsed(meta) => return meta,
-        MoovPlan::NotFound => return None,
-        MoovPlan::ReadRemainder {
-            prefix_end_in_scratch,
-            moov_start_in_scratch,
-            payload_len,
-        } => {
-            let mut moov = vec![0u8; payload_len];
-            let already = prefix_end_in_scratch.saturating_sub(moov_start_in_scratch);
-            if already > 0 {
-                SCRATCH_BUF.with(|cell| {
-                    let buf = cell.borrow();
-                    let copy_n = already.min(payload_len);
-                    moov[..copy_n].copy_from_slice(&buf[moov_start_in_scratch..moov_start_in_scratch + copy_n]);
-                });
-            }
-            if already < payload_len && f.read_exact(&mut moov[already..]).is_err() {
-                return None;
-            }
-            return parse_mp4_moov(&moov, file_size);
-        }
-        MoovPlan::StreamAt {
-            payload_start,
-            payload_end,
-        } => {
-            return parse_mp4_moov_streaming(&mut f, payload_start, payload_end, file_size);
-        }
-        MoovPlan::SeekTo(mut pos) => {
-            // Single direct seek past `mdat` (or other large top-level box), then prefetch 16 KiB
-            // at the target offset so small EOF `moov` boxes finish in 1 read.
-            for _ in 0..128 {
-                if pos + 8 > file_size {
-                    break;
-                }
-                f.seek(SeekFrom::Start(pos)).ok()?;
-                let win_target = (file_size - pos).min(MP4_PREFETCH_BYTES as u64) as usize;
-                let step = SCRATCH_BUF.with(|cell| {
-                    let mut buf = cell.borrow_mut();
-                    let n = match read_up_to_at(&mut f, &mut buf, 0, win_target) {
-                        Ok(n) if n >= 8 => n,
-                        _ => return MoovPlan::NotFound,
-                    };
-                    let mut local = 0usize;
-                    while local + 8 <= n {
-                        let abs_pos = pos + local as u64;
-                        let size32 = u32::from_be_bytes([
-                            buf[local],
-                            buf[local + 1],
-                            buf[local + 2],
-                            buf[local + 3],
-                        ]) as u64;
-                        let fourcc = [
-                            buf[local + 4],
-                            buf[local + 5],
-                            buf[local + 6],
-                            buf[local + 7],
-                        ];
-                        let (box_size, header_len) = if size32 == 1 {
-                            if local + 16 > n {
-                                return MoovPlan::SeekTo(abs_pos);
-                            }
-                            let sz64 = u64::from_be_bytes([
-                                buf[local + 8],
-                                buf[local + 9],
-                                buf[local + 10],
-                                buf[local + 11],
-                                buf[local + 12],
-                                buf[local + 13],
-                                buf[local + 14],
-                                buf[local + 15],
-                            ]);
-                            (sz64, 16u64)
-                        } else if size32 == 0 {
-                            (file_size.saturating_sub(abs_pos), 8u64)
-                        } else {
-                            (size32, 8u64)
-                        };
-                        if box_size < header_len {
-                            return MoovPlan::NotFound;
-                        }
-                        if &fourcc == b"moov" {
-                            let payload_len = box_size - header_len;
-                            let payload_start = abs_pos + header_len;
-                            let payload_end = abs_pos.saturating_add(box_size).min(file_size);
-                            if payload_len == 0 || payload_len > MP4_SELECTIVE_MOOV_MAX_BYTES {
-                                return MoovPlan::NotFound;
-                            }
-                            let local_pstart = local + header_len as usize;
-                            let local_pend = local_pstart.saturating_add(payload_len as usize);
-                            if local_pend <= n {
-                                return MoovPlan::Parsed(parse_mp4_moov(
-                                    &buf[local_pstart..local_pend],
-                                    file_size,
-                                ));
-                            }
-                            if payload_len <= MP4_INMEM_MOOV_MAX_BYTES {
-                                return MoovPlan::ReadRemainder {
-                                    prefix_end_in_scratch: n,
-                                    moov_start_in_scratch: local_pstart,
-                                    payload_len: payload_len as usize,
-                                };
-                            }
-                            return MoovPlan::StreamAt {
-                                payload_start,
-                                payload_end,
-                            };
-                        }
-                        let next_abs = abs_pos.saturating_add(box_size);
-                        if next_abs >= pos + n as u64 {
-                            return MoovPlan::SeekTo(next_abs);
-                        }
-                        local = (next_abs - pos) as usize;
-                    }
-                    MoovPlan::SeekTo(pos + n as u64)
-                });
-
-                match step {
-                    MoovPlan::Parsed(meta) => return meta,
-                    MoovPlan::NotFound => return None,
-                    MoovPlan::ReadRemainder {
-                        prefix_end_in_scratch,
-                        moov_start_in_scratch,
-                        payload_len,
-                    } => {
-                        let mut moov = vec![0u8; payload_len];
-                        let already = prefix_end_in_scratch.saturating_sub(moov_start_in_scratch);
-                        if already > 0 {
-                            SCRATCH_BUF.with(|cell| {
-                                let buf = cell.borrow();
-                                let copy_n = already.min(payload_len);
-                                moov[..copy_n].copy_from_slice(
-                                    &buf[moov_start_in_scratch..moov_start_in_scratch + copy_n],
-                                );
-                            });
-                        }
-                        if already < payload_len && f.read_exact(&mut moov[already..]).is_err() {
-                            return None;
-                        }
-                        return parse_mp4_moov(&moov, file_size);
-                    }
-                    MoovPlan::StreamAt {
-                        payload_start,
-                        payload_end,
-                    } => {
-                        return parse_mp4_moov_streaming(&mut f, payload_start, payload_end, file_size);
-                    }
-                    MoovPlan::SeekTo(next_pos) => {
-                        if next_pos <= pos {
-                            break;
-                        }
-                        pos = next_pos;
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}
-
-/// Selective streaming `moov` parser for very large (>2 MiB) MP4/MOV movie headers:
-/// reads only `mvhd`, `tkhd`, `mdhd`, `hdlr`, `stsd`, and `stts`, seeking directly over multi-MB
-/// `stco`/`co64`/`stsz`/`stss`/`ctts`/`udta` boxes without transferring them over disk/SMB.
-fn parse_mp4_moov_streaming(
-    f: &mut File,
-    moov_start: u64,
-    moov_end: u64,
-    file_size: u64,
-) -> Option<MediaMeta> {
-    let mut movie_duration_secs: Option<f64> = None;
-    let mut video_track: Option<Mp4TrackInfo> = None;
-    let mut audio_codec: Option<String> = None;
-
-    let mut pos = moov_start;
-    while pos + 8 <= moov_end {
-        let Some((fourcc, body_start, box_end)) = read_bmff_box_hdr(f, pos, moov_end) else {
-            break;
-        };
-        if &fourcc == b"mvhd" {
-            if let Some(body) = read_bounded_box(f, body_start, box_end, 256) {
-                if let Some(d) = parse_mvhd_duration(&body) {
-                    if d > 0.0 {
-                        movie_duration_secs = Some(d);
-                    }
-                }
-            }
-        } else if &fourcc == b"trak" && (video_track.is_none() || audio_codec.is_none()) {
-            let t = parse_mp4_trak_streaming(f, body_start, box_end);
-            if t.is_video && video_track.is_none() {
-                video_track = Some(t);
-            } else if t.is_audio && audio_codec.is_none() && !t.codec.is_empty() {
-                audio_codec = Some(t.codec);
-            }
-        }
-        pos = box_end;
-    }
-
-    finalize_mp4_meta(video_track?, movie_duration_secs, audio_codec, file_size)
-}
-
-fn read_bmff_box_hdr(f: &mut File, pos: u64, parent_end: u64) -> Option<([u8; 4], u64, u64)> {
-    if pos + 8 > parent_end {
-        return None;
-    }
-    f.seek(SeekFrom::Start(pos)).ok()?;
+    // Walk top-level boxes, seeking past `mdat` without reading payload bytes
     let mut hdr = [0u8; 16];
-    f.read_exact(&mut hdr[..8]).ok()?;
-    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
-    let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
-    let (box_size, hdr_len) = if size32 == 1 {
-        if pos + 16 > parent_end {
-            return None;
-        }
-        f.read_exact(&mut hdr[8..16]).ok()?;
-        let sz64 = u64::from_be_bytes([
-            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-        ]);
-        (sz64, 16u64)
-    } else if size32 == 0 {
-        (parent_end.saturating_sub(pos), 8u64)
-    } else {
-        (size32, 8u64)
-    };
-    if box_size < hdr_len {
-        return None;
-    }
-    let body_start = pos + hdr_len;
-    let box_end = pos.saturating_add(box_size).min(parent_end);
-    if box_end <= pos {
-        return None;
-    }
-    Some((fourcc, body_start, box_end))
-}
-
-fn read_bounded_box(f: &mut File, start: u64, end: u64, max_bytes: usize) -> Option<Vec<u8>> {
-    let len = end.saturating_sub(start).min(max_bytes as u64) as usize;
-    if len == 0 {
-        return Some(Vec::new());
-    }
-    f.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = vec![0u8; len];
-    f.read_exact(&mut buf).ok()?;
-    Some(buf)
-}
-
-fn parse_mp4_trak_streaming(f: &mut File, trak_start: u64, trak_end: u64) -> Mp4TrackInfo {
-    let mut info = Mp4TrackInfo::default();
-    let mut stts_samples: u64 = 0;
-    let mut stts_delta: u64 = 0;
-
-    let mut pos = trak_start;
-    while pos + 8 <= trak_end {
-        let Some((fourcc, body_start, box_end)) = read_bmff_box_hdr(f, pos, trak_end) else {
+    for _ in 0..256 {
+        if pos + 8 > file_size {
             break;
+        }
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let n = f.read(&mut hdr[..8]).ok()?;
+        if n < 8 {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, header_len) = if size32 == 1 {
+            if f.read_exact(&mut hdr[8..16]).is_err() {
+                break;
+            }
+            let sz64 = u64::from_be_bytes([
+                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+            ]);
+            (sz64, 16u64)
+        } else if size32 == 0 {
+            (file_size.saturating_sub(pos), 8u64)
+        } else {
+            (size32, 8u64)
         };
-        if &fourcc == b"tkhd" {
-            if let Some(body) = read_bounded_box(f, body_start, box_end, 256) {
-                apply_tkhd_box(&body, &mut info);
-            }
-        } else if &fourcc == b"mdia" {
-            let mut mpos = body_start;
-            while mpos + 8 <= box_end {
-                let Some((m_cc, m_start, m_end)) = read_bmff_box_hdr(f, mpos, box_end) else {
-                    break;
-                };
-                if &m_cc == b"mdhd" {
-                    if let Some(body) = read_bounded_box(f, m_start, m_end, 256) {
-                        apply_mdhd_box(&body, &mut info);
-                    }
-                } else if &m_cc == b"hdlr" {
-                    if let Some(body) = read_bounded_box(f, m_start, m_end, 128) {
-                        apply_hdlr_box(&body, &mut info);
-                    }
-                } else if &m_cc == b"minf" {
-                    let mut minf_pos = m_start;
-                    while minf_pos + 8 <= m_end {
-                        let Some((minf_cc, minf_start, minf_end)) =
-                            read_bmff_box_hdr(f, minf_pos, m_end)
-                        else {
-                            break;
-                        };
-                        if &minf_cc == b"stbl" {
-                            let mut spos = minf_start;
-                            while spos + 8 <= minf_end {
-                                let Some((st_cc, st_start, st_end)) =
-                                    read_bmff_box_hdr(f, spos, minf_end)
-                                else {
-                                    break;
-                                };
-                                if &st_cc == b"stsd" {
-                                    if let Some(body) = read_bounded_box(f, st_start, st_end, 4096) {
-                                        apply_stsd_box(&body, &mut info);
-                                    }
-                                } else if &st_cc == b"stts" {
-                                    // Read up to 512 KiB (~65k entries); skip giant tables beyond that
-                                    if let Some(body) =
-                                        read_bounded_box(f, st_start, st_end, 512 * 1024)
-                                    {
-                                        apply_stts_box(&body, &mut stts_samples, &mut stts_delta);
-                                    }
-                                }
-                                // Skip `stco`, `co64`, `stsz`, `stss`, `ctts`, `stsc` directly via seek!
-                                spos = st_end;
-                            }
-                        }
-                        minf_pos = minf_end;
-                    }
+        if box_size < header_len {
+            break;
+        }
+        if &fourcc == b"moov" {
+            let payload_len = box_size - header_len;
+            if payload_len > 0 && payload_len <= MAX_MOOV_BYTES {
+                let mut buf = vec![0u8; payload_len as usize];
+                if f.read_exact(&mut buf).is_ok() {
+                    moov_buf = Some(buf);
                 }
-                mpos = m_end;
             }
+            break;
         }
-        pos = box_end;
+        pos = pos.saturating_add(box_size);
     }
 
-    if info.is_video && info.mdhd_timescale > 0 && stts_samples > 0 && stts_delta > 0 {
-        let fps = (stts_samples as f64 * info.mdhd_timescale as f64) / stts_delta as f64;
-        if (0.5..=1000.0).contains(&fps) {
-            info.fps = Some(fps as f32);
-        }
-    }
-
-    info
+    let moov = moov_buf?;
+    parse_mp4_moov(&moov, file_size)
 }
 
 #[derive(Default)]
@@ -1069,15 +246,7 @@ fn parse_mp4_moov(moov: &[u8], file_size: u64) -> Option<MediaMeta> {
         }
     }
 
-    finalize_mp4_meta(video_track?, movie_duration_secs, audio_codec, file_size)
-}
-
-fn finalize_mp4_meta(
-    vt: Mp4TrackInfo,
-    movie_duration_secs: Option<f64>,
-    audio_codec: Option<String>,
-    file_size: u64,
-) -> Option<MediaMeta> {
+    let vt = video_track?;
     let (mut width, mut height) = if vt.stsd_w > 0 && vt.stsd_h > 0 {
         (vt.stsd_w, vt.stsd_h)
     } else {
@@ -1142,139 +311,114 @@ fn parse_mvhd_duration(body: &[u8]) -> Option<f64> {
     None
 }
 
-fn apply_tkhd_box(body: &[u8], info: &mut Mp4TrackInfo) {
-    if body.is_empty() {
-        return;
-    }
-    let ver = body[0];
-    let (mat_off, dim_off) = if ver == 1 { (52, 88) } else { (40, 76) };
-    if body.len() >= dim_off + 8 {
-        let a = i32::from_be_bytes([
-            body[mat_off],
-            body[mat_off + 1],
-            body[mat_off + 2],
-            body[mat_off + 3],
-        ]);
-        let b = i32::from_be_bytes([
-            body[mat_off + 4],
-            body[mat_off + 5],
-            body[mat_off + 6],
-            body[mat_off + 7],
-        ]);
-        // Rotation by 90° or 270° sets a == 0 and |b| != 0
-        if a == 0 && b != 0 {
-            info.rotated_90 = true;
-        }
-        let w_fixed = u32::from_be_bytes([
-            body[dim_off],
-            body[dim_off + 1],
-            body[dim_off + 2],
-            body[dim_off + 3],
-        ]);
-        let h_fixed = u32::from_be_bytes([
-            body[dim_off + 4],
-            body[dim_off + 5],
-            body[dim_off + 6],
-            body[dim_off + 7],
-        ]);
-        info.tkhd_w = w_fixed >> 16;
-        info.tkhd_h = h_fixed >> 16;
-    }
-}
-
-fn apply_mdhd_box(m_body: &[u8], info: &mut Mp4TrackInfo) {
-    if m_body.is_empty() {
-        return;
-    }
-    let ver = m_body[0];
-    if ver == 0 && m_body.len() >= 20 {
-        info.mdhd_timescale = u32::from_be_bytes([m_body[12], m_body[13], m_body[14], m_body[15]]);
-        info.mdhd_duration =
-            u32::from_be_bytes([m_body[16], m_body[17], m_body[18], m_body[19]]) as u64;
-    } else if ver == 1 && m_body.len() >= 32 {
-        info.mdhd_timescale = u32::from_be_bytes([m_body[20], m_body[21], m_body[22], m_body[23]]);
-        info.mdhd_duration = u64::from_be_bytes([
-            m_body[24], m_body[25], m_body[26], m_body[27], m_body[28], m_body[29], m_body[30],
-            m_body[31],
-        ]);
-    }
-}
-
-fn apply_hdlr_box(m_body: &[u8], info: &mut Mp4TrackInfo) {
-    if m_body.len() >= 12 {
-        let handler = &m_body[8..12];
-        if handler == b"vide" {
-            info.is_video = true;
-        } else if handler == b"soun" {
-            info.is_audio = true;
-        }
-    }
-}
-
-fn apply_stsd_box(st_body: &[u8], info: &mut Mp4TrackInfo) {
-    if st_body.len() >= 16 {
-        let entry = &st_body[8..];
-        if entry.len() >= 8 {
-            let cc = [entry[4], entry[5], entry[6], entry[7]];
-            info.codec = map_mp4_fourcc(&cc);
-            if entry.len() >= 36 {
-                let w = u16::from_be_bytes([entry[32], entry[33]]) as u32;
-                let h = u16::from_be_bytes([entry[34], entry[35]]) as u32;
-                if (16..=32768).contains(&w) && (16..=32768).contains(&h) {
-                    info.stsd_w = w;
-                    info.stsd_h = h;
-                }
-            }
-        }
-    }
-}
-
-fn apply_stts_box(st_body: &[u8], stts_samples: &mut u64, stts_delta: &mut u64) {
-    if st_body.len() >= 8 {
-        let count = u32::from_be_bytes([st_body[4], st_body[5], st_body[6], st_body[7]]) as usize;
-        let max_entries = ((st_body.len() - 8) / 8).min(count).min(65536);
-        for i in 0..max_entries {
-            let o = 8 + i * 8;
-            let sc = u32::from_be_bytes([
-                st_body[o],
-                st_body[o + 1],
-                st_body[o + 2],
-                st_body[o + 3],
-            ]) as u64;
-            let sd = u32::from_be_bytes([
-                st_body[o + 4],
-                st_body[o + 5],
-                st_body[o + 6],
-                st_body[o + 7],
-            ]) as u64;
-            *stts_samples = stts_samples.saturating_add(sc);
-            *stts_delta = stts_delta.saturating_add(sc.saturating_mul(sd));
-        }
-    }
-}
-
 fn parse_mp4_trak(trak: &[u8]) -> Mp4TrackInfo {
     let mut info = Mp4TrackInfo::default();
     let mut stts_samples: u64 = 0;
     let mut stts_delta: u64 = 0;
 
     for (fourcc, body) in iter_bmff_boxes(trak) {
-        if &fourcc == b"tkhd" {
-            apply_tkhd_box(body, &mut info);
+        if &fourcc == b"tkhd" && !body.is_empty() {
+            let ver = body[0];
+            let (mat_off, dim_off) = if ver == 1 { (52, 88) } else { (40, 76) };
+            if body.len() >= dim_off + 8 {
+                let a = i32::from_be_bytes([
+                    body[mat_off],
+                    body[mat_off + 1],
+                    body[mat_off + 2],
+                    body[mat_off + 3],
+                ]);
+                let b = i32::from_be_bytes([
+                    body[mat_off + 4],
+                    body[mat_off + 5],
+                    body[mat_off + 6],
+                    body[mat_off + 7],
+                ]);
+                // Rotation by 90° or 270° sets a == 0 and |b| != 0
+                if a == 0 && b != 0 {
+                    info.rotated_90 = true;
+                }
+                let w_fixed = u32::from_be_bytes([
+                    body[dim_off],
+                    body[dim_off + 1],
+                    body[dim_off + 2],
+                    body[dim_off + 3],
+                ]);
+                let h_fixed = u32::from_be_bytes([
+                    body[dim_off + 4],
+                    body[dim_off + 5],
+                    body[dim_off + 6],
+                    body[dim_off + 7],
+                ]);
+                info.tkhd_w = w_fixed >> 16;
+                info.tkhd_h = h_fixed >> 16;
+            }
         } else if &fourcc == b"mdia" {
             for (m_cc, m_body) in iter_bmff_boxes(body) {
-                if &m_cc == b"mdhd" {
-                    apply_mdhd_box(m_body, &mut info);
-                } else if &m_cc == b"hdlr" {
-                    apply_hdlr_box(m_body, &mut info);
+                if &m_cc == b"mdhd" && !m_body.is_empty() {
+                    let ver = m_body[0];
+                    if ver == 0 && m_body.len() >= 20 {
+                        info.mdhd_timescale =
+                            u32::from_be_bytes([m_body[12], m_body[13], m_body[14], m_body[15]]);
+                        info.mdhd_duration = u32::from_be_bytes([
+                            m_body[16], m_body[17], m_body[18], m_body[19],
+                        ]) as u64;
+                    } else if ver == 1 && m_body.len() >= 32 {
+                        info.mdhd_timescale =
+                            u32::from_be_bytes([m_body[20], m_body[21], m_body[22], m_body[23]]);
+                        info.mdhd_duration = u64::from_be_bytes([
+                            m_body[24], m_body[25], m_body[26], m_body[27], m_body[28],
+                            m_body[29], m_body[30], m_body[31],
+                        ]);
+                    }
+                } else if &m_cc == b"hdlr" && m_body.len() >= 12 {
+                    let handler = &m_body[8..12];
+                    if handler == b"vide" {
+                        info.is_video = true;
+                    } else if handler == b"soun" {
+                        info.is_audio = true;
+                    }
                 } else if &m_cc == b"minf" {
                     for (minf_cc, minf_body) in iter_bmff_boxes(m_body) {
                         if &minf_cc == b"stbl" {
                             for (st_cc, st_body) in iter_bmff_boxes(minf_body) {
-                                if &st_cc == b"stsd" {
-                                    apply_stsd_box(st_body, &mut info);
-                                } else if &st_cc == b"stts" {
-                                    apply_stts_box(st_body, &mut stts_samples, &mut stts_delta);
+                                if &st_cc == b"stsd" && st_body.len() >= 16 {
+                                    let entry = &st_body[8..];
+                                    if entry.len() >= 8 {
+                                        let cc = [entry[4], entry[5], entry[6], entry[7]];
+                                        info.codec = map_mp4_fourcc(&cc);
+                                        if entry.len() >= 36 {
+                                            let w = u16::from_be_bytes([entry[32], entry[33]]) as u32;
+                                            let h = u16::from_be_bytes([entry[34], entry[35]]) as u32;
+                                            if (16..=32768).contains(&w) && (16..=32768).contains(&h)
+                                            {
+                                                info.stsd_w = w;
+                                                info.stsd_h = h;
+                                            }
+                                        }
+                                    }
+                                } else if &st_cc == b"stts" && st_body.len() >= 8 {
+                                    let count = u32::from_be_bytes([
+                                        st_body[4], st_body[5], st_body[6], st_body[7],
+                                    ]) as usize;
+                                    let max_entries = ((st_body.len() - 8) / 8).min(count).min(65536);
+                                    for i in 0..max_entries {
+                                        let o = 8 + i * 8;
+                                        let sc = u32::from_be_bytes([
+                                            st_body[o],
+                                            st_body[o + 1],
+                                            st_body[o + 2],
+                                            st_body[o + 3],
+                                        ]) as u64;
+                                        let sd = u32::from_be_bytes([
+                                            st_body[o + 4],
+                                            st_body[o + 5],
+                                            st_body[o + 6],
+                                            st_body[o + 7],
+                                        ]) as u64;
+                                        stts_samples = stts_samples.saturating_add(sc);
+                                        stts_delta =
+                                            stts_delta.saturating_add(sc.saturating_mul(sd));
+                                    }
                                 }
                             }
                         }
@@ -1369,22 +513,11 @@ fn map_mp4_fourcc(cc: &[u8; 4]) -> String {
 
 fn probe_mkv_webm(path: &Path, file_size: u64) -> Option<MediaMeta> {
     let mut f = File::open(path).ok()?;
-    let initial = (file_size as usize).min(MKV_INITIAL_READ_BYTES);
-    SCRATCH_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        let mut n = read_up_to_at(&mut f, &mut buf, 0, initial).ok()?;
-        if let Some(meta) = parse_mkv_bytes(&buf[..n], file_size) {
-            return Some(meta);
-        }
-        let max_target = (file_size as usize).min(MAX_MKV_HEADER_BYTES);
-        if n < max_target {
-            if let Ok(extra) = read_up_to_at(&mut f, &mut buf, n, max_target - n) {
-                n += extra;
-                return parse_mkv_bytes(&buf[..n], file_size);
-            }
-        }
-        None
-    })
+    let to_read = (file_size as usize).min(MAX_MKV_HEADER_BYTES);
+    let mut buf = vec![0u8; to_read];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    parse_mkv_bytes(&buf, file_size)
 }
 
 fn parse_mkv_bytes(buf: &[u8], file_size: u64) -> Option<MediaMeta> {
@@ -1685,11 +818,10 @@ fn map_mkv_codec(id: &str) -> String {
 fn probe_avi(path: &Path, file_size: u64) -> Option<MediaMeta> {
     let mut f = File::open(path).ok()?;
     let to_read = (file_size as usize).min(MAX_AVI_HEADER_BYTES);
-    SCRATCH_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        let n = read_up_to_at(&mut f, &mut buf, 0, to_read).ok()?;
-        parse_avi_bytes(&buf[..n], file_size)
-    })
+    let mut buf = vec![0u8; to_read];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    parse_avi_bytes(&buf, file_size)
 }
 
 fn parse_avi_bytes(buf: &[u8], file_size: u64) -> Option<MediaMeta> {
@@ -1848,11 +980,18 @@ struct ExifHeaderData {
     width: Option<u32>,
     height: Option<u32>,
     bit_depth: Option<u8>,
-    samples_per_pixel: Option<u16>,
     orientation: Option<u16>,
     dpi: Option<u32>,
     camera_model: Option<String>,
     date_taken: Option<String>,
+}
+
+fn parse_exif_from_file(path: &Path) -> Option<ExifHeaderData> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; MAX_EXIF_SCAN_BYTES];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    parse_exif_bytes(&buf)
 }
 
 fn parse_exif_bytes(buf: &[u8]) -> Option<ExifHeaderData> {
@@ -1993,20 +1132,10 @@ fn parse_tiff_ifd(tiff: &[u8]) -> Option<ExifHeaderData> {
         match tag {
             0x0100 => out.width = read_uint(typ, val_off),
             0x0101 => out.height = read_uint(typ, val_off),
-            0x0102 => {
-                // BitsPerSample: inline when count <= 2, offset when count >= 3 (e.g. RGB [8,8,8])
-                out.bit_depth = if typ == 3 && cnt > 2 {
-                    r32(val_off)
-                        .and_then(|off| r16(off as usize))
-                        .map(|v| v as u8)
-                } else {
-                    read_uint(typ, val_off).map(|v| v as u8)
-                };
-            }
+            0x0102 => out.bit_depth = read_uint(typ, val_off).map(|v| v as u8),
             0x010F => make = read_ascii(cnt, val_off),
             0x0110 => model = read_ascii(cnt, val_off),
             0x0112 => out.orientation = read_uint(typ, val_off).map(|v| v as u16),
-            0x0115 => out.samples_per_pixel = read_uint(typ, val_off).map(|v| v as u16),
             0x011A if typ == 5 => x_res = read_rational(val_off),
             0x0128 => {
                 if let Some(u) = read_uint(typ, val_off) {
@@ -2085,8 +1214,44 @@ fn normalize_exif_date(raw: &str) -> String {
     }
 }
 
-fn parse_psd_bytes(hdr: &[u8]) -> Option<MediaMeta> {
-    if hdr.len() < 26 || &hdr[0..4] != b"8BPS" {
+fn parse_png_dpi(path: &Path) -> Option<u32> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 4096];
+    let n = f.read(&mut buf).ok()?;
+    if n < 33 || &buf[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= n {
+        let len = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let cc = &buf[pos + 4..pos + 8];
+        if cc == b"IDAT" || cc == b"IEND" {
+            break;
+        }
+        if cc == b"pHYs" && len == 9 && pos + 8 + 9 <= n {
+            let ppu_x = u32::from_be_bytes([
+                buf[pos + 8],
+                buf[pos + 9],
+                buf[pos + 10],
+                buf[pos + 11],
+            ]);
+            let unit = buf[pos + 16];
+            if unit == 1 && ppu_x > 0 {
+                // pixels per meter -> DPI
+                return Some(((ppu_x as f64) * 0.0254).round() as u32);
+            }
+            return None;
+        }
+        pos = pos.saturating_add(12 + len);
+    }
+    None
+}
+
+fn probe_psd(path: &Path) -> Option<MediaMeta> {
+    let mut f = File::open(path).ok()?;
+    let mut hdr = [0u8; 26];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"8BPS" {
         return None;
     }
     let channels = u16::from_be_bytes([hdr[12], hdr[13]]);
@@ -2117,8 +1282,11 @@ fn parse_psd_bytes(hdr: &[u8]) -> Option<MediaMeta> {
     })
 }
 
-fn parse_svg_bytes(buf: &[u8]) -> Option<MediaMeta> {
-    let text = String::from_utf8_lossy(&buf[..buf.len().min(8192)]);
+fn probe_svg(path: &Path) -> Option<MediaMeta> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 8192];
+    let n = f.read(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]);
     let svg_pos = text.find("<svg")?;
     let tag_end = text[svg_pos..].find('>')? + svg_pos;
     let tag = &text[svg_pos..=tag_end];
@@ -2180,7 +1348,11 @@ fn extract_xml_attr(tag: &str, name: &str) -> Option<String> {
     Some(after[..end].to_string())
 }
 
-fn parse_isobmff_image_bytes(buf: &[u8], ext_lower: &str) -> Option<MediaMeta> {
+fn probe_isobmff_image(path: &Path, ext_lower: &str) -> Option<MediaMeta> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; 65_536];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
     // Find `ispe` (Image Spatial Extents) FullBox: 4B size + "ispe" + 4B ver/flags + 4B w + 4B h
     let mut best: Option<(u32, u32)> = None;
     for i in 0..buf.len().saturating_sub(16) {
@@ -2467,236 +1639,5 @@ mod tests {
         assert_eq!((png_meta.width, png_meta.height), (640, 480));
         assert_eq!(png_meta.codec_or_color, "RGB 8b");
         assert_eq!(png_meta.bit_depth, Some(8));
-    }
-
-    #[test]
-    fn test_single_read_image_parsers_jpeg_png_bmp_gif_webp_tiff_and_exif() {
-        let dir = tempdir().unwrap();
-
-        // 1. Synthetic JPEG with APP1 EXIF (Sony ILCE-7M4, Orientation=6 -> swap 4000x3000 to 3000x4000, 300 DPI) + SOF0
-        let mut tiff = Vec::new();
-        tiff.extend_from_slice(b"II"); // Little-endian
-        tiff.extend_from_slice(&42u16.to_le_bytes());
-        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
-        // IFD0: 5 entries -> size = 2 + 5*12 + 4 = 66 bytes -> strings start at offset 8 + 66 = 74
-        let make_str = b"Sony\0";
-        let model_str = b"ILCE-7M4\0";
-        let date_str = b"2025:09:26 14:32:10\0";
-        let make_off = 74u32;
-        let model_off = make_off + make_str.len() as u32;
-        let date_off = model_off + model_str.len() as u32;
-        let xres_off = date_off + date_str.len() as u32;
-
-        tiff.extend_from_slice(&5u16.to_le_bytes());
-        // Tag 0x010F Make (ASCII, count 5)
-        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
-        tiff.extend_from_slice(&2u16.to_le_bytes());
-        tiff.extend_from_slice(&(make_str.len() as u32).to_le_bytes());
-        tiff.extend_from_slice(&make_off.to_le_bytes());
-        // Tag 0x0110 Model (ASCII, count 9)
-        tiff.extend_from_slice(&0x0110u16.to_le_bytes());
-        tiff.extend_from_slice(&2u16.to_le_bytes());
-        tiff.extend_from_slice(&(model_str.len() as u32).to_le_bytes());
-        tiff.extend_from_slice(&model_off.to_le_bytes());
-        // Tag 0x0112 Orientation = 6 (90° CW -> swap width/height)
-        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
-        tiff.extend_from_slice(&3u16.to_le_bytes());
-        tiff.extend_from_slice(&1u32.to_le_bytes());
-        tiff.extend_from_slice(&6u16.to_le_bytes());
-        tiff.extend_from_slice(&0u16.to_le_bytes());
-        // Tag 0x011A XResolution = 300/1 (RATIONAL)
-        tiff.extend_from_slice(&0x011Au16.to_le_bytes());
-        tiff.extend_from_slice(&5u16.to_le_bytes());
-        tiff.extend_from_slice(&1u32.to_le_bytes());
-        tiff.extend_from_slice(&xres_off.to_le_bytes());
-        // Tag 0x0132 DateTime
-        tiff.extend_from_slice(&0x0132u16.to_le_bytes());
-        tiff.extend_from_slice(&2u16.to_le_bytes());
-        tiff.extend_from_slice(&(date_str.len() as u32).to_le_bytes());
-        tiff.extend_from_slice(&date_off.to_le_bytes());
-        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
-        tiff.extend_from_slice(make_str);
-        tiff.extend_from_slice(model_str);
-        tiff.extend_from_slice(date_str);
-        tiff.extend_from_slice(&300u32.to_le_bytes());
-        tiff.extend_from_slice(&1u32.to_le_bytes());
-
-        let mut app1 = Vec::new();
-        app1.extend_from_slice(b"Exif\0\0");
-        app1.extend_from_slice(&tiff);
-
-        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
-        jpg.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
-        jpg.extend_from_slice(&app1);
-        // SOF0: precision=8, height=3000, width=4000, components=3
-        let sof0 = [8u8, (3000u16 >> 8) as u8, (3000u16 & 0xFF) as u8, (4000u16 >> 8) as u8, (4000u16 & 0xFF) as u8, 3u8];
-        jpg.extend_from_slice(&[0xFF, 0xC0]);
-        jpg.extend_from_slice(&((sof0.len() + 2) as u16).to_be_bytes());
-        jpg.extend_from_slice(&sof0);
-        jpg.extend_from_slice(&[0xFF, 0xD9]);
-
-        let jpg_path = dir.path().join("camera.jpg");
-        std::fs::write(&jpg_path, &jpg).unwrap();
-        let jm = probe_media_file(&jpg_path, "jpg", jpg.len() as u64, false).expect("JPEG parsed");
-        assert_eq!((jm.width, jm.height), (3000, 4000)); // swapped by EXIF orientation 6
-        assert_eq!(jm.codec_or_color, "RGB 8b");
-        assert_eq!(jm.dpi, Some(300));
-        assert_eq!(jm.camera_model.as_deref(), Some("Sony ILCE-7M4"));
-        assert_eq!(jm.date_taken.as_deref(), Some("2025-09-26 14:32"));
-
-        // 2. Synthetic PNG with IHDR (1920x1080 RGBA 16b) + pHYs (11811 px/m -> 300 DPI)
-        let mut png = Vec::new();
-        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-        png.extend_from_slice(&13u32.to_be_bytes());
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&1920u32.to_be_bytes());
-        png.extend_from_slice(&1080u32.to_be_bytes());
-        png.extend_from_slice(&[16, 6, 0, 0, 0]); // 16-bit RGBA
-        png.extend_from_slice(&0u32.to_be_bytes()); // CRC
-        png.extend_from_slice(&9u32.to_be_bytes());
-        png.extend_from_slice(b"pHYs");
-        png.extend_from_slice(&11811u32.to_be_bytes());
-        png.extend_from_slice(&11811u32.to_be_bytes());
-        png.push(1); // meters
-        png.extend_from_slice(&0u32.to_be_bytes()); // CRC
-        let png_path = dir.path().join("render.png");
-        std::fs::write(&png_path, &png).unwrap();
-        let pm = probe_media_file(&png_path, "png", png.len() as u64, false).expect("PNG parsed");
-        assert_eq!((pm.width, pm.height), (1920, 1080));
-        assert_eq!(pm.codec_or_color, "RGBA 16b");
-        assert_eq!(pm.bit_depth, Some(16));
-        assert_eq!(pm.dpi, Some(300));
-
-        // 3. Synthetic BMP (1280x720, 24-bit RGB)
-        let mut bmp = vec![0u8; 54];
-        bmp[0..2].copy_from_slice(b"BM");
-        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
-        bmp[18..22].copy_from_slice(&1280i32.to_le_bytes());
-        bmp[22..26].copy_from_slice(&(-720i32).to_le_bytes()); // top-down negative height
-        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
-        let bmp_path = dir.path().join("frame.bmp");
-        std::fs::write(&bmp_path, &bmp).unwrap();
-        let bm = probe_media_file(&bmp_path, "bmp", bmp.len() as u64, false).expect("BMP parsed");
-        assert_eq!((bm.width, bm.height), (1280, 720));
-        assert_eq!(bm.codec_or_color, "RGB 8b");
-
-        // 4. Synthetic GIF89a (800x600)
-        let mut gif = Vec::new();
-        gif.extend_from_slice(b"GIF89a");
-        gif.extend_from_slice(&800u16.to_le_bytes());
-        gif.extend_from_slice(&600u16.to_le_bytes());
-        gif.extend_from_slice(&[0u8; 6]);
-        let gif_path = dir.path().join("anim.gif");
-        std::fs::write(&gif_path, &gif).unwrap();
-        let gm = probe_media_file(&gif_path, "gif", gif.len() as u64, false).expect("GIF parsed");
-        assert_eq!((gm.width, gm.height), (800, 600));
-
-        // 5. Synthetic WebP VP8X (2560x1440 with alpha)
-        let mut webp = Vec::new();
-        webp.extend_from_slice(b"RIFF");
-        webp.extend_from_slice(&22u32.to_le_bytes());
-        webp.extend_from_slice(b"WEBP");
-        webp.extend_from_slice(b"VP8X");
-        webp.extend_from_slice(&10u32.to_le_bytes());
-        let w_m1 = 2560u32 - 1;
-        let h_m1 = 1440u32 - 1;
-        webp.extend_from_slice(&[
-            0x10, 0, 0, 0, // alpha flag set
-            (w_m1 & 0xFF) as u8,
-            ((w_m1 >> 8) & 0xFF) as u8,
-            ((w_m1 >> 16) & 0xFF) as u8,
-            (h_m1 & 0xFF) as u8,
-            ((h_m1 >> 8) & 0xFF) as u8,
-            ((h_m1 >> 16) & 0xFF) as u8,
-        ]);
-        let webp_path = dir.path().join("hero.webp");
-        std::fs::write(&webp_path, &webp).unwrap();
-        let wm = probe_media_file(&webp_path, "webp", webp.len() as u64, false).expect("WebP parsed");
-        assert_eq!((wm.width, wm.height), (2560, 1440));
-        assert_eq!(wm.codec_or_color, "RGBA 8b");
-    }
-
-    #[test]
-    fn test_mp4_moov_at_end_and_streaming_selective_skip() {
-        let dir = tempdir().unwrap();
-
-        let mut mvhd = vec![0u8; 24];
-        mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
-        mvhd[16..20].copy_from_slice(&20_000u32.to_be_bytes()); // 20s
-
-        let mut tkhd = vec![0u8; 84];
-        tkhd[76..80].copy_from_slice(&(3840u32 << 16).to_be_bytes());
-        tkhd[80..84].copy_from_slice(&(2160u32 << 16).to_be_bytes());
-
-        let mut mdhd = vec![0u8; 24];
-        mdhd[12..16].copy_from_slice(&60_000u32.to_be_bytes());
-        mdhd[16..20].copy_from_slice(&1_200_000u32.to_be_bytes());
-
-        let mut hdlr = vec![0u8; 16];
-        hdlr[8..12].copy_from_slice(b"vide");
-
-        let mut stsd = vec![0u8; 8 + 40];
-        stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
-        stsd[8..12].copy_from_slice(&40u32.to_be_bytes());
-        stsd[12..16].copy_from_slice(b"hvc1");
-        stsd[40..42].copy_from_slice(&3840u16.to_be_bytes());
-        stsd[42..44].copy_from_slice(&2160u16.to_be_bytes());
-
-        let mut stts = vec![0u8; 16];
-        stts[4..8].copy_from_slice(&1u32.to_be_bytes());
-        stts[8..12].copy_from_slice(&1200u32.to_be_bytes());
-        stts[12..16].copy_from_slice(&1000u32.to_be_bytes()); // 60 fps
-
-        // Dummy `stsz` box to confirm streaming parser skips unused tables cleanly
-        let stsz_dummy = vec![0u8; 4096];
-
-        let mut stbl_p = Vec::new();
-        stbl_p.extend(make_bmff_box(b"stsd", &stsd));
-        stbl_p.extend(make_bmff_box(b"stsz", &stsz_dummy));
-        stbl_p.extend(make_bmff_box(b"stts", &stts));
-        let minf = make_bmff_box(b"minf", &make_bmff_box(b"stbl", &stbl_p));
-        let mut mdia_p = Vec::new();
-        mdia_p.extend(make_bmff_box(b"mdhd", &mdhd));
-        mdia_p.extend(make_bmff_box(b"hdlr", &hdlr));
-        mdia_p.extend(minf);
-        let mut trak_p = Vec::new();
-        trak_p.extend(make_bmff_box(b"tkhd", &tkhd));
-        trak_p.extend(make_bmff_box(b"mdia", &mdia_p));
-        let mut moov_p = Vec::new();
-        moov_p.extend(make_bmff_box(b"mvhd", &mvhd));
-        moov_p.extend(make_bmff_box(b"trak", &trak_p));
-
-        // Build an MP4 where `mdat` (40 KiB, well past 16 KiB prefetch!) comes BEFORE `moov`
-        let mut mp4_eof = Vec::new();
-        mp4_eof.extend(make_bmff_box(b"ftyp", b"isom\0\0\x02\0"));
-        mp4_eof.extend(make_bmff_box(b"free", &[0u8; 32]));
-        mp4_eof.extend(make_bmff_box(b"mdat", &vec![0u8; 40_000]));
-        let moov_offset = mp4_eof.len() as u64;
-        let moov_box = make_bmff_box(b"moov", &moov_p);
-        mp4_eof.extend(&moov_box);
-
-        let path = dir.path().join("4k_eof_moov.mp4");
-        std::fs::write(&path, &mp4_eof).unwrap();
-        let file_len = mp4_eof.len() as u64;
-
-        // 1. Standard probe (16 KiB prefetch -> single direct seek to moov at EOF)
-        let meta = probe_media_file(&path, "mp4", file_len, false).expect("EOF moov MP4 parsed");
-        assert_eq!((meta.width, meta.height), (3840, 2160));
-        assert_eq!(meta.codec_or_color, "HEVC");
-        assert!((meta.fps.unwrap() - 60.0).abs() < 0.01);
-        assert!((meta.duration_secs.unwrap() - 20.0).abs() < 0.01);
-
-        // 2. Streaming selective moov parser directly on the same file
-        let mut f = File::open(&path).unwrap();
-        let sm = parse_mp4_moov_streaming(
-            &mut f,
-            moov_offset + 8,
-            moov_offset + moov_box.len() as u64,
-            file_len,
-        )
-        .expect("Streaming selective moov parsed");
-        assert_eq!((sm.width, sm.height), (3840, 2160));
-        assert_eq!(sm.codec_or_color, "HEVC");
-        assert!((sm.fps.unwrap() - 60.0).abs() < 0.01);
     }
 }

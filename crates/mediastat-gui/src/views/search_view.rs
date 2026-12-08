@@ -2879,40 +2879,18 @@ impl SearchViewState {
                     "Visible media columns in table (Auto adapts to videos or images)",
                 ));
 
-            if let Some(st) = media_probe.batch_stats() {
-                let speed_eta = if st.rate_per_sec >= 1.0 {
-                    let rate_txt = format_count(st.rate_per_sec.round() as u64);
-                    if let Some(eta) = st.eta_secs {
-                        let eta_txt = if eta >= 60 {
-                            format!("{}m {}s", eta / 60, eta % 60)
-                        } else {
-                            format!("{eta}s")
-                        };
-                        format!(" ({rate_txt}/s · ~{eta_txt})")
-                    } else {
-                        format!(" ({rate_txt}/s)")
-                    }
-                } else {
-                    String::new()
-                };
+            if let Some((done, total_b)) = media_probe.batch_progress() {
                 ui.label(
                     RichText::new(format!(
-                        "⏳ {}: {} / {}{}",
+                        "⏳ {}: {} / {}",
                         t("Metadatos", "Metadata"),
-                        format_count(st.done as u64),
-                        format_count(st.total as u64),
-                        speed_eta,
+                        format_count(done as u64),
+                        format_count(total_b as u64),
                     ))
                     .small()
                     .strong()
                     .color(pal.warning),
-                )
-                .on_hover_text(format!(
-                    "{} {} · {}",
-                    st.threads,
-                    t("hilos paralelos", "parallel threads"),
-                    st.media_type.label()
-                ));
+                );
                 if ui
                     .small_button(t("✕ Cancelar", "✕ Cancel"))
                     .clicked()
