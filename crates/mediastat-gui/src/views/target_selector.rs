@@ -29,7 +29,7 @@ pub struct TargetSelectorState {
 }
 
 impl TargetSelectorState {
-    pub fn new(drives: Vec<DriveInfo>, _settings: &AppSettings) -> Self {
+    pub fn new(drives: Vec<DriveInfo>, settings: &AppSettings) -> Self {
         let len = drives.len();
         let is_elevated = is_process_elevated();
         Self {
@@ -43,7 +43,7 @@ impl TargetSelectorState {
             find_duplicates: false,
             sparse_duplicates: false,
             resolve_owners: false,
-            scan_threads: 0,
+            scan_threads: settings.scan_threads,
             is_elevated,
         }
     }
@@ -85,7 +85,7 @@ impl TargetSelectorState {
             sparse_duplicate_hash: self.sparse_duplicates,
             duplicate_min_size_bytes: 64 * 1024,
             resolve_owners_during_scan: self.resolve_owners,
-            scan_threads: self.scan_threads,
+            scan_threads: settings.scan_threads,
             process_hardlinks: settings.process_hardlinks,
             use_backup_restore: settings.use_backup_restore_privilege,
             process_priority: settings.process_priority,
@@ -466,6 +466,35 @@ impl TargetSelectorState {
                 )
             },
         );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t("Hilos de escaneo:", "Scan threads:"));
+            ui.add(
+                egui::DragValue::new(&mut settings.scan_threads)
+                    .range(0..=64)
+                    .speed(0.2),
+            );
+            self.scan_threads = settings.scan_threads;
+            if settings.scan_threads == 0 {
+                ui.label(
+                    RichText::new(t(
+                        "Auto (SSD: 8–32 · SMB: 16 · USB: 6 · HDD: 4)",
+                        "Auto (SSD: 8–32 · SMB: 16 · USB: 6 · HDD: 4)",
+                    ))
+                    .small()
+                    .weak(),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        settings.scan_threads,
+                        t("hilos manuales", "manual threads")
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+        });
         ui.horizontal(|ui| {
             ui.label(t("Excluir carpetas:", "Exclude folders:"));
             ui.add(egui::TextEdit::singleline(&mut self.excluded_input).desired_width(f32::INFINITY));

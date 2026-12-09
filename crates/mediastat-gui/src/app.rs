@@ -140,8 +140,16 @@ pub struct MediaStatApp {
 
 pub fn main_window_title() -> &'static str {
     t(
-        "MediaStat v0.3 — Analizador de Espacio en Disco estilo WinDirStat · Búsqueda Avanzada & SysAdmin",
-        "MediaStat v0.3 — WinDirStat-Style Disk Space Analyzer · Advanced Search & SysAdmin",
+        concat!(
+            "MediaStat v",
+            env!("CARGO_PKG_VERSION"),
+            " — Analizador de Espacio en Disco estilo WinDirStat · Búsqueda Avanzada & SysAdmin"
+        ),
+        concat!(
+            "MediaStat v",
+            env!("CARGO_PKG_VERSION"),
+            " — WinDirStat-Style Disk Space Analyzer · Advanced Search & SysAdmin"
+        ),
     )
 }
 
@@ -2300,7 +2308,10 @@ impl MediaStatApp {
                         ui.close_menu();
                     }
                     if ui
-                        .button(t("ℹ Acerca de MediaStat v0.3", "ℹ About MediaStat v0.3"))
+                        .button(t(
+                            concat!("ℹ Acerca de MediaStat v", env!("CARGO_PKG_VERSION")),
+                            concat!("ℹ About MediaStat v", env!("CARGO_PKG_VERSION")),
+                        ))
                         .clicked()
                     {
                         self.about_open = true;
@@ -3552,8 +3563,16 @@ impl MediaStatApp {
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(ui.available_width().min(660.0));
                     ui.heading(t(
-                        "MediaStat v0.3 — Analizador de Espacio en Disco estilo WinDirStat",
-                        "MediaStat v0.3 — WinDirStat-Style Disk Space Analyzer",
+                        concat!(
+                            "MediaStat v",
+                            env!("CARGO_PKG_VERSION"),
+                            " — Analizador de Espacio en Disco estilo WinDirStat"
+                        ),
+                        concat!(
+                            "MediaStat v",
+                            env!("CARGO_PKG_VERSION"),
+                            " — WinDirStat-Style Disk Space Analyzer"
+                        ),
                     ));
                     ui.add_space(8.0);
                     ui.add(
@@ -4450,7 +4469,10 @@ impl MediaStatApp {
                 ctx,
                 NativeWindowConfig {
                     id: "about_modal_window",
-                    title: t("Acerca de MediaStat v0.3", "About MediaStat v0.3"),
+                    title: t(
+                        concat!("Acerca de MediaStat v", env!("CARGO_PKG_VERSION")),
+                        concat!("About MediaStat v", env!("CARGO_PKG_VERSION")),
+                    ),
                     default_size: [520.0, 185.0],
                     min_size: [400.0, 150.0],
                     resizable: true,
@@ -4458,7 +4480,7 @@ impl MediaStatApp {
                 },
                 &mut open,
                 |_vp_ctx, ui, _close_now| {
-                    ui.heading("MediaStat v0.3");
+                    ui.heading(concat!("MediaStat v", env!("CARGO_PKG_VERSION")));
                     ui.label(t(
                         "Analizador de espacio en disco estilo WinDirStat (NtQueryDirectoryFile / NTFS $MFT multihilo, Hardlinks NTFS, Cushion 3D exacto con 18 colores + XYSlider, 12 layouts, ventanas libres) + Búsqueda Avanzada por categorías/extensiones + SysAdmin.",
                         "WinDirStat-style disk space analyzer (multi-threaded NtQueryDirectoryFile / NTFS $MFT, NTFS Hardlinks, exact 18-color 3D Cushion + XYSlider, 12 layouts, free OS windows) + Advanced Search by categories/extensions + SysAdmin.",

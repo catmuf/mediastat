@@ -1039,6 +1039,9 @@ pub struct AppSettings {
     pub use_backup_restore_privilege: bool,
     #[serde(default)]
     pub process_priority: ProcessPriority,
+    /// Directory scanner worker thread count (`0` = automatic by storage type, `1..=64` = manual).
+    #[serde(default)]
+    pub scan_threads: usize,
     #[serde(default = "default_true")]
     pub exclude_junctions: bool,
     #[serde(default = "default_true")]
@@ -1095,6 +1098,7 @@ impl Default for AppSettings {
             process_hardlinks: true,
             use_backup_restore_privilege: true,
             process_priority: ProcessPriority::Normal,
+            scan_threads: 0,
             exclude_junctions: true,
             exclude_symlinks_dir: true,
             exclude_symlinks_file: true,

@@ -178,6 +178,28 @@ impl CompiledFilters {
         })
     }
 
+    /// Fast check: whether any directory exclusion regex is configured.
+    #[inline]
+    pub fn has_dir_filters(&self) -> bool {
+        !self.exclude_dirs.is_empty()
+    }
+
+    /// Fast check: whether any file path/name regex filter is configured.
+    #[inline]
+    pub fn has_file_path_filters(&self) -> bool {
+        !self.exclude_files.is_empty()
+            || !self.include_files.is_empty()
+            || !self.include_dirs.is_empty()
+    }
+
+    /// Fast check: whether any file filter (path, size, or age) is active.
+    #[inline]
+    pub fn has_any_file_filters(&self) -> bool {
+        self.has_file_path_filters()
+            || self.size_cmp != SizeComparison::Ignore
+            || self.age_cutoff_unix.is_some()
+    }
+
     /// Returns `true` if a directory should be skipped during traversal.
     pub fn is_dir_excluded(&self, dir_name: &str, full_path: &str) -> bool {
         self.exclude_dirs

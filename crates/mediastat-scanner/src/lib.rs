@@ -7,8 +7,9 @@ pub mod walker;
 pub mod watcher;
 
 pub use drives::{
-    detect_path_media_type, enumerate_drives, is_process_elevated, query_recycle_bin,
-    query_volume_space, resolve_to_unc_path, whole_volume_drive_letter, DriveInfo, DriveMediaType,
+    detect_path_media_type, enumerate_drives, is_process_elevated, is_rotational_drive,
+    query_recycle_bin, query_volume_space, resolve_to_unc_path, whole_volume_drive_letter,
+    DriveInfo, DriveMediaType,
 };
 pub use duplicates::{compute_file_hashes, FileHashes};
 pub use permissions::{resolve_owner_single, resolve_owners_for_nodes, scan_permissions_for_scope};

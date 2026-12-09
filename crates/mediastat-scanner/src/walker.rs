@@ -1,14 +1,19 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crossbeam_channel::{bounded, unbounded};
+use ahash::AHashMap;
+use crossbeam_channel::bounded;
 use mediastat_core::{
     CompiledFilters, IssueKind, NodeFlags, NodeId, ProcessPriority, ScanConfig, ScanIssue,
     ScanTree, WinAttrs,
 };
+use parking_lot::{Condvar, Mutex};
 
 use crate::drives::{detect_path_media_type, query_volume_space, DriveMediaType};
+
+const NO_DIR_TOKEN: u32 = u32::MAX;
 
 /// Shared atomic counters updated continuously by scan workers with zero lock contention.
 #[derive(Debug, Default)]
@@ -17,6 +22,153 @@ pub struct WalkerCounters {
     pub dirs_scanned: AtomicU64,
     pub bytes_scanned: AtomicU64,
     pub errors: AtomicU64,
+}
+
+/// Zero-sleep condition-variable pause gate (mirrors WinDirStat `BlockingQueue` suspend/resume).
+#[derive(Debug, Default)]
+pub struct PauseGate {
+    paused: AtomicBool,
+    lock: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl PauseGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+        let mut guard = self.lock.lock();
+        *guard = paused;
+        if !paused {
+            self.cvar.notify_all();
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Wake all paused workers immediately (e.g. when cancellation is requested).
+    pub fn wake_all(&self) {
+        let _guard = self.lock.lock();
+        self.cvar.notify_all();
+    }
+
+    /// Block the calling worker without spinning until unpaused or cancelled.
+    #[inline]
+    pub fn wait_if_paused(&self, cancel: &AtomicBool) {
+        if !self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.lock.lock();
+        while *guard && !cancel.load(Ordering::Relaxed) {
+            self.cvar.wait(&mut guard);
+        }
+    }
+}
+
+/// Registry of active synchronous-I/O worker thread handles so cancellation can immediately
+/// interrupt blocked SMB/disk syscalls via Win32 `CancelSynchronousIo` (WinDirStat 2.10.1 parity).
+#[derive(Debug, Default)]
+pub struct IoCancelRegistry {
+    #[cfg(windows)]
+    handles: Mutex<Vec<isize>>,
+}
+
+impl IoCancelRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Abort any in-flight synchronous Windows I/O calls on registered scan workers.
+    pub fn cancel_all_io(&self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::HANDLE;
+
+            extern "system" {
+                fn CancelSynchronousIo(hthread: HANDLE) -> i32;
+            }
+
+            let handles = self.handles.lock();
+            for &raw in handles.iter() {
+                unsafe {
+                    CancelSynchronousIo(raw as HANDLE);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn register_current_thread(self: &Arc<Self>) -> WorkerIoGuard {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{
+                DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
+            };
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+
+            let mut dup: HANDLE = std::ptr::null_mut();
+            let ok = unsafe {
+                let proc = GetCurrentProcess();
+                DuplicateHandle(
+                    proc,
+                    GetCurrentThread(),
+                    proc,
+                    &mut dup,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                ) != 0
+            };
+            if ok && !dup.is_null() && dup != INVALID_HANDLE_VALUE {
+                let raw = dup as isize;
+                self.handles.lock().push(raw);
+                return WorkerIoGuard {
+                    registry: Arc::clone(self),
+                    raw_handle: Some(raw),
+                };
+            }
+            WorkerIoGuard {
+                registry: Arc::clone(self),
+                raw_handle: None,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            WorkerIoGuard {
+                _registry: Arc::clone(self),
+            }
+        }
+    }
+}
+
+pub(crate) struct WorkerIoGuard {
+    #[cfg(windows)]
+    registry: Arc<IoCancelRegistry>,
+    #[cfg(windows)]
+    raw_handle: Option<isize>,
+    #[cfg(not(windows))]
+    _registry: Arc<IoCancelRegistry>,
+}
+
+impl Drop for WorkerIoGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(raw) = self.raw_handle.take() {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            {
+                let mut handles = self.registry.handles.lock();
+                if let Some(pos) = handles.iter().position(|&h| h == raw) {
+                    handles.swap_remove(pos);
+                }
+            }
+            unsafe {
+                CloseHandle(raw as HANDLE);
+            }
+        }
+    }
 }
 
 /// Traversal exclusion flags mirroring upstream WinDirStat `Options.h`.
@@ -44,7 +196,7 @@ impl From<&ScanConfig> for WalkerPolicy {
 }
 
 struct DirBatch {
-    parent_id: NodeId,
+    parent_token: u32,
     parent_path: PathBuf,
     access_denied: bool,
     entries: Vec<RawEntry>,
@@ -52,6 +204,7 @@ struct DirBatch {
 
 struct RawEntry {
     name: String,
+    dir_token: u32,
     is_dir: bool,
     is_symlink: bool,
     is_junction: bool,
@@ -63,6 +216,39 @@ struct RawEntry {
     file_id: u64,
     mtime_secs: i64,
     ctime_secs: i64,
+}
+
+struct WorkItem {
+    dir_token: u32,
+    path: PathBuf,
+    target_idx: u16,
+}
+
+struct TargetScanCtx {
+    cluster_size: u64,
+    is_remote: bool,
+    supports_file_id: AtomicBool,
+}
+
+struct SharedWorkQueue {
+    global: Mutex<VecDeque<WorkItem>>,
+    cvar: Condvar,
+    active_work: AtomicUsize,
+    waiters: AtomicUsize,
+    global_len: AtomicUsize,
+}
+
+impl SharedWorkQueue {
+    fn new(initial_items: Vec<WorkItem>) -> Self {
+        let n = initial_items.len();
+        Self {
+            global: Mutex::new(VecDeque::from(initial_items)),
+            cvar: Condvar::new(),
+            active_work: AtomicUsize::new(n),
+            waiters: AtomicUsize::new(0),
+            global_len: AtomicUsize::new(n),
+        }
+    }
 }
 
 /// Enable `SE_BACKUP_NAME` and `SE_RESTORE_NAME` on the current process token (exact WinDirStat
@@ -149,7 +335,8 @@ pub fn apply_process_priority(priority: ProcessPriority) {
 }
 
 /// Engine A — High-throughput multithreaded parallel directory walker using `ntdll!NtQueryDirectoryFile`
-/// (4 MiB local buffer / 64 KiB SMB buffer, `FileIdFullDirectoryInformation`, automatic fallback).
+/// (4 MiB local buffer / 64 KiB SMB buffer, `FileIdFullDirectoryInformation`, automatic fallback),
+/// per-worker LIFO/DFS work-stealing, direct worker subtree descent, and instant `CancelSynchronousIo`.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_target_parallel(
     tree: &mut ScanTree,
@@ -159,7 +346,8 @@ pub fn scan_target_parallel(
     requested_threads: usize,
     counters: &Arc<WalkerCounters>,
     cancel: &Arc<AtomicBool>,
-    pause: &Arc<AtomicBool>,
+    pause_gate: &Arc<PauseGate>,
+    io_cancel: &Arc<IoCancelRegistry>,
 ) -> NodeId {
     let root_id = tree.add_root_target(target_root);
     if let Some(vs) = query_volume_space(target_root) {
@@ -174,7 +362,8 @@ pub fn scan_target_parallel(
         requested_threads,
         counters,
         cancel,
-        pause,
+        pause_gate,
+        io_cancel,
     );
     root_id
 }
@@ -190,152 +379,336 @@ pub fn scan_into_existing_dir(
     requested_threads: usize,
     counters: &Arc<WalkerCounters>,
     cancel: &Arc<AtomicBool>,
-    pause: &Arc<AtomicBool>,
+    pause_gate: &Arc<PauseGate>,
+    io_cancel: &Arc<IoCancelRegistry>,
 ) {
-    let media_type = detect_path_media_type(root_path);
-    let is_remote = matches!(media_type, DriveMediaType::NetworkShare);
+    let targets = [(root_id, root_path.to_path_buf())];
+    scan_targets_parallel(
+        tree,
+        &targets,
+        filters,
+        policy,
+        requested_threads,
+        counters,
+        cancel,
+        pause_gate,
+        io_cancel,
+    );
+}
+
+/// Concurrent multi-target DFS work-stealing walker: scans N targets (multiple SMB shares, drives,
+/// or folders) simultaneously across a single shared worker pool with zero collector round-trip latency.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_targets_parallel(
+    tree: &mut ScanTree,
+    targets: &[(NodeId, PathBuf)],
+    filters: &Arc<CompiledFilters>,
+    policy: WalkerPolicy,
+    requested_threads: usize,
+    counters: &Arc<WalkerCounters>,
+    cancel: &Arc<AtomicBool>,
+    pause_gate: &Arc<PauseGate>,
+    io_cancel: &Arc<IoCancelRegistry>,
+) {
+    if targets.is_empty() {
+        return;
+    }
+
+    let mut max_auto_threads = 4usize;
+    let mut target_ctxs = Vec::with_capacity(targets.len());
+    let mut initial_items = Vec::with_capacity(targets.len());
+    let mut token_to_node: Vec<Option<NodeId>> = Vec::with_capacity(targets.len().max(1024));
+
+    for (idx, (root_id, root_path)) in targets.iter().enumerate() {
+        let media_type = detect_path_media_type(root_path);
+        max_auto_threads = max_auto_threads.max(media_type.recommended_threads());
+        let is_remote = matches!(media_type, DriveMediaType::NetworkShare);
+        target_ctxs.push(TargetScanCtx {
+            cluster_size: query_cluster_size(root_path),
+            is_remote,
+            supports_file_id: AtomicBool::new(!is_remote),
+        });
+        token_to_node.push(Some(*root_id));
+        initial_items.push(WorkItem {
+            dir_token: idx as u32,
+            path: root_path.clone(),
+            target_idx: idx as u16,
+        });
+    }
+
     let thread_count = if requested_threads > 0 {
         requested_threads.clamp(1, 64)
     } else {
-        media_type.recommended_threads()
+        max_auto_threads
     };
 
-    let cluster_size = query_cluster_size(root_path);
-    let supports_file_id = Arc::new(AtomicBool::new(!is_remote));
-
-    let (work_tx, work_rx) = unbounded::<(NodeId, PathBuf)>();
-    let (batch_tx, batch_rx) = bounded::<DirBatch>(thread_count * 4);
-    let in_flight = Arc::new(AtomicUsize::new(1));
-
-    let _ = work_tx.send((root_id, root_path.to_path_buf()));
+    let target_ctxs = Arc::new(target_ctxs);
+    let queue = Arc::new(SharedWorkQueue::new(initial_items));
+    let next_dir_token = Arc::new(AtomicU32::new(targets.len() as u32));
+    let (batch_tx, batch_rx) = bounded::<DirBatch>(thread_count * 16);
 
     let mut handles = Vec::with_capacity(thread_count);
     for _ in 0..thread_count {
-        let rx = work_rx.clone();
+        let q = Arc::clone(&queue);
+        let ctxs = Arc::clone(&target_ctxs);
+        let tok_gen = Arc::clone(&next_dir_token);
         let btx = batch_tx.clone();
         let flt = Arc::clone(filters);
         let cnt = Arc::clone(counters);
-        let sup_fid = Arc::clone(&supports_file_id);
         let cancel_flag = Arc::clone(cancel);
-        let pause_flag = Arc::clone(pause);
+        let pause_ref = Arc::clone(pause_gate);
+        let io_reg = Arc::clone(io_cancel);
 
         handles.push(std::thread::spawn(move || {
-            while let Ok((parent_id, dir_path)) = rx.recv() {
+            let _io_guard = io_reg.register_current_thread();
+            let mut local_stack: Vec<WorkItem> = Vec::with_capacity(64);
+            let mut sub_items: Vec<WorkItem> = Vec::with_capacity(32);
+
+            loop {
+                // 1. Pop from thread-local LIFO/DFS stack (zero lock contention, hot cache locality)
+                let item = if let Some(it) = local_stack.pop() {
+                    it
+                } else {
+                    // 2. Steal an upper-level directory from the shared FIFO deque
+                    let mut guard = q.global.lock();
+                    loop {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            let drained = guard.len();
+                            guard.clear();
+                            q.global_len.store(0, Ordering::Relaxed);
+                            if drained > 0 {
+                                q.active_work.fetch_sub(drained, Ordering::AcqRel);
+                            }
+                            q.cvar.notify_all();
+                            return;
+                        }
+                        if let Some(it) = guard.pop_front() {
+                            q.global_len.store(guard.len(), Ordering::Relaxed);
+                            break it;
+                        }
+                        if q.active_work.load(Ordering::Acquire) == 0 {
+                            return;
+                        }
+                        q.waiters.fetch_add(1, Ordering::Relaxed);
+                        q.cvar.wait(&mut guard);
+                        q.waiters.fetch_sub(1, Ordering::Relaxed);
+                    }
+                };
+
+                pause_ref.wait_if_paused(&cancel_flag);
                 if cancel_flag.load(Ordering::Relaxed) {
-                    let _ = btx.send(DirBatch {
-                        parent_id,
-                        parent_path: dir_path,
-                        access_denied: false,
-                        entries: Vec::new(),
-                    });
-                    continue;
-                }
-                while pause_flag.load(Ordering::Relaxed) && !cancel_flag.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let drop_count = 1 + local_stack.len();
+                    local_stack.clear();
+                    q.active_work.fetch_sub(drop_count, Ordering::AcqRel);
+                    let mut guard = q.global.lock();
+                    let drained = guard.len();
+                    guard.clear();
+                    q.global_len.store(0, Ordering::Relaxed);
+                    if drained > 0 {
+                        q.active_work.fetch_sub(drained, Ordering::AcqRel);
+                    }
+                    q.cvar.notify_all();
+                    return;
                 }
 
-                let (entries, access_denied) = read_dir_fast(
-                    &dir_path,
+                let tctx = &ctxs[item.target_idx as usize];
+                let (mut entries, access_denied) = read_dir_fast(
+                    &item.path,
                     &flt,
                     policy,
-                    cluster_size,
-                    is_remote,
-                    &sup_fid,
+                    tctx.cluster_size,
+                    tctx.is_remote,
+                    &tctx.supports_file_id,
                     &cnt,
                 );
-                if btx
+
+                // 3. Direct worker subtree descent: assign atomic dir tokens without waiting for collector
+                sub_items.clear();
+                for entry in &mut entries {
+                    let skip_descend = (entry.is_symlink && policy.exclude_symlinks_dir)
+                        || (entry.is_junction && policy.exclude_junctions)
+                        || (entry.is_mount_point && policy.exclude_mount_points);
+                    if entry.is_dir && !skip_descend {
+                        let sub_token = tok_gen.fetch_add(1, Ordering::Relaxed);
+                        entry.dir_token = sub_token;
+                        sub_items.push(WorkItem {
+                            dir_token: sub_token,
+                            path: item.path.join(&entry.name),
+                            target_idx: item.target_idx,
+                        });
+                    }
+                }
+
+                let new_subs = sub_items.len();
+                if new_subs > 0 {
+                    q.active_work.fetch_add(new_subs, Ordering::AcqRel);
+                }
+
+                // 4. Send parent batch BEFORE exposing subdirs to other workers so parent_token
+                //    arrives in batch_rx ahead of any child batch (FIFO ordering).
+                let send_ok = btx
                     .send(DirBatch {
-                        parent_id,
-                        parent_path: dir_path,
+                        parent_token: item.dir_token,
+                        parent_path: item.path,
                         access_denied,
                         entries,
                     })
-                    .is_err()
-                {
-                    break;
+                    .is_ok();
+
+                if !send_ok {
+                    let drop_count = 1 + new_subs + local_stack.len();
+                    local_stack.clear();
+                    sub_items.clear();
+                    q.active_work.fetch_sub(drop_count, Ordering::AcqRel);
+                    let _g = q.global.lock();
+                    q.cvar.notify_all();
+                    return;
+                }
+
+                // 5. Distribute discovered subdirectories: keep local DFS hot, spill excess to idle workers
+                if new_subs > 0 {
+                    let should_share = new_subs > 1
+                        && (q.waiters.load(Ordering::Relaxed) > 0
+                            || q.global_len.load(Ordering::Relaxed) < thread_count * 2);
+
+                    if should_share {
+                        // Reverse so the first discovered child stays on our local LIFO stack (DFS),
+                        // while sibling subtrees are pushed to the global deque for idle workers.
+                        let mut iter = sub_items.drain(..);
+                        if let Some(first_local) = iter.next() {
+                            local_stack.push(first_local);
+                        }
+                        let mut guard = q.global.lock();
+                        let mut pushed = 0usize;
+                        for sub in iter {
+                            guard.push_back(sub);
+                            pushed += 1;
+                        }
+                        q.global_len.store(guard.len(), Ordering::Relaxed);
+                        if pushed == 1 {
+                            q.cvar.notify_one();
+                        } else if pushed > 1 {
+                            q.cvar.notify_all();
+                        }
+                    } else {
+                        // Zero-lock DFS push in reverse so pop() visits directories in natural order
+                        for sub in sub_items.drain(..).rev() {
+                            local_stack.push(sub);
+                        }
+                    }
+                }
+
+                // 6. Mark current directory finished; wake sleeping workers if all work is complete
+                if q.active_work.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _g = q.global.lock();
+                    q.cvar.notify_all();
                 }
             }
         }));
     }
     drop(batch_tx);
 
-    while in_flight.load(Ordering::Acquire) > 0 {
-        let Ok(batch) = batch_rx.recv() else {
-            break;
-        };
-        in_flight.fetch_sub(1, Ordering::AcqRel);
+    // Collector loop: single-threaded SoA arena insertion with zero PathBuf allocs for normal files
+    let mut pending: AHashMap<u32, Vec<DirBatch>> = AHashMap::new();
+    let mut ready_queue: VecDeque<(NodeId, DirBatch)> = VecDeque::new();
 
+    while let Ok(batch) = batch_rx.recv() {
         if cancel.load(Ordering::Relaxed) {
             continue;
         }
-
-        if batch.access_denied {
-            tree.flags[batch.parent_id.index()].insert(NodeFlags::ACCESS_DENIED);
-            if tree.issues.len() < 100_000 {
-                tree.issues.push(ScanIssue {
-                    kind: IssueKind::AccessDenied,
-                    path: batch.parent_path.clone(),
-                    detail: "Permiso denegado al enumerar carpeta (prueba con Modo Administrador)".into(),
-                });
-            }
+        let parent_idx = batch.parent_token as usize;
+        if let Some(parent_id) = token_to_node.get(parent_idx).copied().flatten() {
+            ready_queue.push_back((parent_id, batch));
+        } else {
+            pending.entry(batch.parent_token).or_default().push(batch);
+            continue;
         }
 
-        for entry in batch.entries {
-            let mut flags = NodeFlags::empty();
-            if entry.is_dir {
-                flags.insert(NodeFlags::IS_DIR);
-            }
-            if entry.is_symlink {
-                flags.insert(NodeFlags::IS_SYMLINK);
-            }
-            if entry.is_junction {
-                flags.insert(NodeFlags::IS_JUNCTION);
-            }
-            if entry.is_mount_point {
-                flags.insert(NodeFlags::IS_MOUNT_POINT);
-            }
-            if entry.is_hidden {
-                flags.insert(NodeFlags::IS_HIDDEN);
-            }
-
-            let child_path = batch.parent_path.join(&entry.name);
-            let path_len = child_path.as_os_str().len();
-            if path_len > 260 {
-                flags.insert(NodeFlags::IS_LONG_PATH);
+        while let Some((parent_id, cur_batch)) = ready_queue.pop_front() {
+            if cur_batch.access_denied {
+                tree.flags[parent_id.index()].insert(NodeFlags::ACCESS_DENIED);
                 if tree.issues.len() < 100_000 {
                     tree.issues.push(ScanIssue {
-                        kind: IssueKind::LongPath,
-                        path: child_path.clone(),
-                        detail: format!("Longitud de ruta: {path_len} caracteres (>260 MAX_PATH)"),
+                        kind: IssueKind::AccessDenied,
+                        path: cur_batch.parent_path.clone(),
+                        detail:
+                            "Permiso denegado al enumerar carpeta (prueba con Modo Administrador)"
+                                .into(),
                     });
                 }
             }
 
-            let child_id = tree.add_child_full_with_ctime(
-                batch.parent_id,
-                &entry.name,
-                flags,
-                entry.win_attrs,
-                entry.logical_size,
-                entry.allocated_size,
-                entry.file_id,
-                entry.mtime_secs,
-                entry.ctime_secs,
-            );
+            let parent_bytes = cur_batch.parent_path.as_os_str().as_encoded_bytes();
+            let parent_len = parent_bytes.len();
+            let sep_len =
+                usize::from(!parent_bytes.ends_with(b"\\") && !parent_bytes.ends_with(b"/"));
 
-            // Traverse into subdirectories unless excluded by WinDirStat reparse rules
-            let skip_descend = (entry.is_symlink && policy.exclude_symlinks_dir)
-                || (entry.is_junction && policy.exclude_junctions)
-                || (entry.is_mount_point && policy.exclude_mount_points);
+            for entry in cur_batch.entries {
+                let mut flags = NodeFlags::empty();
+                if entry.is_dir {
+                    flags.insert(NodeFlags::IS_DIR);
+                }
+                if entry.is_symlink {
+                    flags.insert(NodeFlags::IS_SYMLINK);
+                }
+                if entry.is_junction {
+                    flags.insert(NodeFlags::IS_JUNCTION);
+                }
+                if entry.is_mount_point {
+                    flags.insert(NodeFlags::IS_MOUNT_POINT);
+                }
+                if entry.is_hidden {
+                    flags.insert(NodeFlags::IS_HIDDEN);
+                }
 
-            if entry.is_dir && !skip_descend {
-                in_flight.fetch_add(1, Ordering::AcqRel);
-                let _ = work_tx.send((child_id, child_path));
+                // O(1) path length check — only allocate PathBuf if path actually exceeds 260 chars
+                let path_len = parent_len + sep_len + entry.name.len();
+                if path_len > 260 {
+                    flags.insert(NodeFlags::IS_LONG_PATH);
+                    if tree.issues.len() < 100_000 {
+                        tree.issues.push(ScanIssue {
+                            kind: IssueKind::LongPath,
+                            path: cur_batch.parent_path.join(&entry.name),
+                            detail: format!(
+                                "Longitud de ruta: {path_len} caracteres (>260 MAX_PATH)"
+                            ),
+                        });
+                    }
+                }
+
+                let child_id = tree.add_child_full_with_ctime(
+                    parent_id,
+                    &entry.name,
+                    flags,
+                    entry.win_attrs,
+                    entry.logical_size,
+                    entry.allocated_size,
+                    entry.file_id,
+                    entry.mtime_secs,
+                    entry.ctime_secs,
+                );
+
+                if entry.dir_token != NO_DIR_TOKEN {
+                    let tok = entry.dir_token as usize;
+                    if tok >= token_to_node.len() {
+                        token_to_node.resize(tok + 1, None);
+                    }
+                    token_to_node[tok] = Some(child_id);
+                    if let Some(waiting_batches) = pending.remove(&entry.dir_token) {
+                        for wb in waiting_batches {
+                            ready_queue.push_back((child_id, wb));
+                        }
+                    }
+                }
             }
         }
     }
 
-    drop(work_tx);
+    // Wake any sleeping workers in case cancellation ended collection early
+    {
+        let _g = queue.global.lock();
+        queue.cvar.notify_all();
+    }
     for h in handles {
         let _ = h.join();
     }
@@ -416,7 +789,10 @@ mod nt_query {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
-    use super::{align_to_cluster, filetime_to_unix_secs, RawEntry, WalkerCounters, WalkerPolicy};
+    use super::{
+        align_to_cluster, filetime_to_unix_secs, RawEntry, WalkerCounters, WalkerPolicy,
+        NO_DIR_TOKEN,
+    };
 
     // Exact WinDirStat FinderBasic.cpp constants
     const LOCAL_BUFFER_BYTES: usize = 4 * 1024 * 1024; // 4 MiB on local NTFS/FAT
@@ -474,9 +850,52 @@ mod nt_query {
         })
     }
 
-    // 8-byte aligned thread-local reusable buffer (zero heap churn across millions of directories!)
+    // Reusable thread-local buffers (zero heap churn across millions of directories & entries!)
     thread_local! {
         static DIR_BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; LOCAL_BUFFER_BYTES / 8]);
+        static WIDE_PATH_BUF: RefCell<Vec<u16>> = RefCell::new(Vec::with_capacity(512));
+        static NAME_U16_BUF: RefCell<Vec<u16>> = RefCell::new(Vec::with_capacity(260));
+        static FULL_PATH_BUF: RefCell<String> = RefCell::new(String::with_capacity(512));
+    }
+
+    /// Decode a UTF-16LE filename byte slice with zero intermediate `Vec<u16>` / `OsString`
+    /// allocation on the ASCII fast path, trimming unexpected trailing NULs (WinDirStat 2.10.1
+    /// `FinderBasic.cpp` fix for non-compliant SMB/NAS servers) and skipping `.` / `..`.
+    #[inline]
+    fn decode_utf16le_entry_name(raw_name_bytes: &[u8]) -> Option<String> {
+        let mut pairs = raw_name_bytes.as_chunks::<2>().0;
+        // Trim unexpected trailing '\0' code units returned by some SMB servers
+        while let Some(&[0, 0]) = pairs.last() {
+            pairs = &pairs[..pairs.len() - 1];
+        }
+        let u16_count = pairs.len();
+        if u16_count == 0 {
+            return None;
+        }
+        // Fast check for "." and ".." before any allocation
+        if (u16_count == 1 && pairs[0] == [b'.', 0])
+            || (u16_count == 2 && pairs[0] == [b'.', 0] && pairs[1] == [b'.', 0])
+        {
+            return None;
+        }
+
+        // Fast path: pure ASCII (~95%+ of filenames) — single exact-sized UTF-8 allocation
+        if pairs.iter().all(|&[lo, hi]| hi == 0 && lo < 0x80) {
+            let mut ascii = Vec::with_capacity(u16_count);
+            for &[lo, _] in pairs {
+                ascii.push(lo);
+            }
+            // SAFETY: every pushed byte is < 0x80, therefore valid UTF-8.
+            return Some(unsafe { String::from_utf8_unchecked(ascii) });
+        }
+
+        // Non-ASCII fallback: reuse thread-local Vec<u16>
+        Some(NAME_U16_BUF.with(|cell| {
+            let mut u16s = cell.borrow_mut();
+            u16s.clear();
+            u16s.extend(pairs.iter().map(|&c| u16::from_le_bytes(c)));
+            String::from_utf16_lossy(&u16s)
+        }))
     }
 
     /// Check whether an `IO_REPARSE_TAG_MOUNT_POINT` directory is a NTFS Junction (vs Volume Mount Point),
@@ -520,10 +939,6 @@ mod nt_query {
         if !ok || (returned as usize) < 16 {
             return true;
         }
-        // REPARSE_DATA_BUFFER for MountPoint:
-        // [0..4] ReparseTag, [4..6] ReparseDataLength, [6..8] Reserved,
-        // [8..10] SubstituteNameOffset, [10..12] SubstituteNameLength, [12..14] PrintNameOffset,
-        // [14..16] PrintNameLength, [16..] PathBuffer (UTF-16)
         let sub_off = u16::from_le_bytes([buf[8], buf[9]]) as usize;
         let sub_len = u16::from_le_bytes([buf[10], buf[11]]) as usize;
         let start = 16 + sub_off;
@@ -537,7 +952,9 @@ mod nt_query {
             .iter()
             .map(|&c| u16::from_le_bytes(c))
             .collect();
-        let target = OsString::from_wide(&u16_slice).to_string_lossy().to_ascii_lowercase();
+        let target = OsString::from_wide(&u16_slice)
+            .to_string_lossy()
+            .to_ascii_lowercase();
         // Volume mount points point to `\??\volume{guid}\`; junctions point to `\??\x:\...`
         !target.starts_with(r"\??\volume{")
     }
@@ -564,36 +981,39 @@ mod nt_query {
 
         let raw = dir.to_string_lossy();
         let trimmed = raw.trim_end_matches(['\\', '/']);
-        let ext_prefix = if trimmed.starts_with(r"\\?\") {
-            trimmed.to_string()
-        } else if let Some(unc_rest) = trimmed.strip_prefix(r"\\") {
-            format!(r"\\?\UNC\{unc_rest}")
-        } else {
-            format!(r"\\?\{trimmed}")
-        };
-        // Drive roots like `\\?\C:` MUST end with `\` for CreateFileW directory handle!
-        let open_path = if ext_prefix.ends_with(':') {
-            format!(r"{ext_prefix}\")
-        } else {
-            ext_prefix.clone()
-        };
 
-        let wide_dir: Vec<u16> = OsStr::new(&open_path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        // Encode extended-length path into reusable thread-local Vec<u16> (zero heap alloc per dir!)
+        let handle = WIDE_PATH_BUF.with(|cell| {
+            let mut wide = cell.borrow_mut();
+            wide.clear();
+            if trimmed.starts_with(r"\\?\") {
+                wide.extend(OsStr::new(trimmed).encode_wide());
+            } else if let Some(unc_rest) = trimmed.strip_prefix(r"\\") {
+                wide.extend(OsStr::new(r"\\?\UNC\").encode_wide());
+                wide.extend(OsStr::new(unc_rest).encode_wide());
+            } else {
+                wide.extend(OsStr::new(r"\\?\").encode_wide());
+                wide.extend(OsStr::new(trimmed).encode_wide());
+            }
+            // Drive roots like `\\?\C:` MUST end with `\` for CreateFileW directory handle!
+            if trimmed.ends_with(':') {
+                wide.push(b'\\' as u16);
+            }
+            wide.push(0);
 
-        let handle = unsafe {
-            CreateFileW(
-                wide_dir.as_ptr(),
-                FILE_LIST_DIRECTORY | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                std::ptr::null_mut(),
-            )
-        };
+            unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    std::ptr::null_mut(),
+                )
+            }
+        });
+
         if handle == INVALID_HANDLE_VALUE {
             let err = unsafe { GetLastError() };
             counters.errors.fetch_add(1, Ordering::Relaxed);
@@ -605,6 +1025,10 @@ mod nt_query {
         } else {
             LOCAL_BUFFER_BYTES
         };
+        let has_dir_filters = filters.has_dir_filters();
+        let has_file_filters = filters.has_any_file_filters();
+        let has_file_path_filters = filters.has_file_path_filters();
+
         let mut out = Vec::with_capacity(64);
         let mut local_files = 0u64;
         let mut local_dirs = 0u64;
@@ -718,149 +1142,168 @@ mod nt_query {
 
                     let name_start = min_hdr;
                     let name_end = (name_start + name_bytes).min(b.len());
-                    let u16_count = (name_end - name_start) / 2;
 
-                    if u16_count > 0 {
-                        let name_u16: Vec<u16> = b[name_start..name_start + u16_count * 2]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|&c| u16::from_le_bytes(c))
-                            .collect();
+                    if let Some(name) = decode_utf16le_entry_name(&b[name_start..name_end]) {
+                        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                        let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                        let reparse_tag = if is_reparse { ea_or_reparse } else { 0 };
 
-                        let is_dot = (u16_count == 1 && name_u16[0] == b'.' as u16)
-                            || (u16_count == 2
-                                && name_u16[0] == b'.' as u16
-                                && name_u16[1] == b'.' as u16);
+                        // Exact WinDirStat FinderBasic.cpp: mark WOF-compressed files as COMPRESSED!
+                        if reparse_tag == IO_REPARSE_TAG_WOF {
+                            attrs |= FILE_ATTRIBUTE_COMPRESSED;
+                        }
 
-                        if !is_dot {
-                            let name = OsString::from_wide(&name_u16)
-                                .to_string_lossy()
-                                .into_owned();
-                            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-                            let reparse_tag = if is_reparse { ea_or_reparse } else { 0 };
+                        let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+                        let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM) != 0;
+                        let is_cloud = (attrs
+                            & (FILE_ATTRIBUTE_OFFLINE
+                                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+                            != 0
+                            || is_cloud_reparse_tag(reparse_tag);
 
-                            // Exact WinDirStat FinderBasic.cpp: mark WOF-compressed files as COMPRESSED!
-                            if reparse_tag == IO_REPARSE_TAG_WOF {
-                                attrs |= FILE_ATTRIBUTE_COMPRESSED;
+                        let mut is_symlink = reparse_tag == IO_REPARSE_TAG_SYMLINK;
+                        let mut is_junction = false;
+                        let mut is_mount_point = false;
+
+                        if is_reparse && is_dir && reparse_tag == IO_REPARSE_TAG_MOUNT_POINT {
+                            let full_ext = if trimmed.starts_with(r"\\?\") {
+                                format!(r"{trimmed}\{name}")
+                            } else if let Some(unc_rest) = trimmed.strip_prefix(r"\\") {
+                                format!(r"\\?\UNC\{unc_rest}\{name}")
+                            } else {
+                                format!(r"\\?\{trimmed}\{name}")
+                            };
+                            if is_reparse_junction(&full_ext) {
+                                is_junction = true;
+                            } else {
+                                is_mount_point = true;
+                            }
+                        } else if is_reparse
+                            && !is_cloud
+                            && reparse_tag != IO_REPARSE_TAG_WOF
+                            && reparse_tag != IO_REPARSE_TAG_MOUNT_POINT
+                        {
+                            // Unknown non-cloud/non-WOF reparse point on a directory: treat conservatively as symlink
+                            is_symlink = true;
+                        }
+
+                        // Apply WinDirStat attribute/reparse exclusions
+                        let policy_excluded = (policy.exclude_hidden && is_hidden)
+                            || (policy.exclude_protected_system && is_hidden && is_system)
+                            || (!is_dir && is_symlink && policy.exclude_symlinks_file);
+
+                        if !policy_excluded {
+                            let mut win_attrs = WinAttrs::empty();
+                            if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+                                win_attrs.insert(WinAttrs::READONLY);
+                            }
+                            if is_hidden {
+                                win_attrs.insert(WinAttrs::HIDDEN);
+                            }
+                            if is_system {
+                                win_attrs.insert(WinAttrs::SYSTEM);
+                            }
+                            if (attrs & FILE_ATTRIBUTE_ARCHIVE) != 0 {
+                                win_attrs.insert(WinAttrs::ARCHIVE);
+                            }
+                            if (attrs & FILE_ATTRIBUTE_COMPRESSED) != 0 {
+                                win_attrs.insert(WinAttrs::COMPRESSED);
+                            }
+                            if (attrs & FILE_ATTRIBUTE_ENCRYPTED) != 0 {
+                                win_attrs.insert(WinAttrs::ENCRYPTED);
+                            }
+                            if (attrs & FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+                                win_attrs.insert(WinAttrs::SPARSE);
+                            }
+                            if is_cloud {
+                                win_attrs.insert(WinAttrs::OFFLINE_CLOUD);
+                            }
+                            if is_reparse {
+                                win_attrs.insert(WinAttrs::REPARSE);
                             }
 
-                            let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
-                            let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM) != 0;
-                            let is_cloud = (attrs
-                                & (FILE_ATTRIBUTE_OFFLINE
-                                    | FILE_ATTRIBUTE_RECALL_ON_OPEN
-                                    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
-                                != 0
-                                || is_cloud_reparse_tag(reparse_tag);
+                            let logical_size = if is_dir { 0 } else { end_of_file };
+                            let mtime_secs = filetime_to_unix_secs(last_write);
+                            let ctime_secs = filetime_to_unix_secs(creation_time);
 
-                            let mut is_symlink = reparse_tag == IO_REPARSE_TAG_SYMLINK;
-                            let mut is_junction = false;
-                            let mut is_mount_point = false;
-
-                            if is_reparse && is_dir && reparse_tag == IO_REPARSE_TAG_MOUNT_POINT {
-                                let full_ext = format!(r"{ext_prefix}\{name}");
-                                if is_reparse_junction(&full_ext) {
-                                    is_junction = true;
+                            // Zero-alloc filter fast path: only format full_str when path filters are active
+                            let excluded = if is_dir {
+                                if has_dir_filters {
+                                    FULL_PATH_BUF.with(|fcell| {
+                                        let mut full = fcell.borrow_mut();
+                                        full.clear();
+                                        full.push_str(trimmed);
+                                        full.push('\\');
+                                        full.push_str(&name);
+                                        filters.is_dir_excluded(&name, &full)
+                                    })
                                 } else {
-                                    is_mount_point = true;
+                                    false
                                 }
-                            } else if is_reparse
-                                && !is_cloud
-                                && reparse_tag != IO_REPARSE_TAG_WOF
-                                && reparse_tag != IO_REPARSE_TAG_MOUNT_POINT
-                            {
-                                // Unknown non-cloud/non-WOF reparse point on a directory: treat conservatively as symlink
-                                is_symlink = true;
-                            }
-
-                            // Apply WinDirStat attribute/reparse exclusions
-                            let policy_excluded = (policy.exclude_hidden && is_hidden)
-                                || (policy.exclude_protected_system && is_hidden && is_system)
-                                || (!is_dir && is_symlink && policy.exclude_symlinks_file);
-
-                            if !policy_excluded {
-                                let mut win_attrs = WinAttrs::empty();
-                                if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
-                                    win_attrs.insert(WinAttrs::READONLY);
-                                }
-                                if is_hidden {
-                                    win_attrs.insert(WinAttrs::HIDDEN);
-                                }
-                                if is_system {
-                                    win_attrs.insert(WinAttrs::SYSTEM);
-                                }
-                                if (attrs & FILE_ATTRIBUTE_ARCHIVE) != 0 {
-                                    win_attrs.insert(WinAttrs::ARCHIVE);
-                                }
-                                if (attrs & FILE_ATTRIBUTE_COMPRESSED) != 0 {
-                                    win_attrs.insert(WinAttrs::COMPRESSED);
-                                }
-                                if (attrs & FILE_ATTRIBUTE_ENCRYPTED) != 0 {
-                                    win_attrs.insert(WinAttrs::ENCRYPTED);
-                                }
-                                if (attrs & FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
-                                    win_attrs.insert(WinAttrs::SPARSE);
-                                }
-                                if is_cloud {
-                                    win_attrs.insert(WinAttrs::OFFLINE_CLOUD);
-                                }
-                                if is_reparse {
-                                    win_attrs.insert(WinAttrs::REPARSE);
-                                }
-
-                                let logical_size = if is_dir { 0 } else { end_of_file };
-                                let mtime_secs = filetime_to_unix_secs(last_write);
-                                let ctime_secs = filetime_to_unix_secs(creation_time);
-                                let full_str = format!(r"{trimmed}\{name}");
-                                let excluded = if is_dir {
-                                    filters.is_dir_excluded(&name, &full_str)
-                                } else {
+                            } else if !has_file_filters {
+                                false
+                            } else if has_file_path_filters {
+                                FULL_PATH_BUF.with(|fcell| {
+                                    let mut full = fcell.borrow_mut();
+                                    full.clear();
+                                    full.push_str(trimmed);
+                                    full.push('\\');
+                                    full.push_str(&name);
                                     filters.is_file_excluded(
                                         &name,
-                                        &full_str,
+                                        &full,
                                         logical_size,
                                         mtime_secs,
                                         ctime_secs,
                                     )
+                                })
+                            } else {
+                                filters.is_file_excluded(
+                                    &name,
+                                    "",
+                                    logical_size,
+                                    mtime_secs,
+                                    ctime_secs,
+                                )
+                            };
+
+                            if !excluded {
+                                // NtQueryDirectoryFile already returns exact physical AllocationSize!
+                                let allocated_size = if is_dir || is_cloud {
+                                    0
+                                } else if alloc_raw > 0
+                                    || logical_size == 0
+                                    || win_attrs
+                                        .intersects(WinAttrs::COMPRESSED | WinAttrs::SPARSE)
+                                {
+                                    alloc_raw
+                                } else {
+                                    align_to_cluster(logical_size, cluster_size)
                                 };
 
-                                if !excluded {
-                                    // NtQueryDirectoryFile already returns exact physical AllocationSize!
-                                    let allocated_size = if is_dir || is_cloud {
-                                        0
-                                    } else if alloc_raw > 0
-                                        || logical_size == 0
-                                        || win_attrs.intersects(WinAttrs::COMPRESSED | WinAttrs::SPARSE)
-                                    {
-                                        alloc_raw
-                                    } else {
-                                        align_to_cluster(logical_size, cluster_size)
-                                    };
-
-                                    if is_dir {
-                                        local_dirs += 1;
-                                    } else {
-                                        local_files += 1;
-                                        local_bytes += logical_size;
-                                    }
-
-                                    out.push(RawEntry {
-                                        name,
-                                        is_dir,
-                                        is_symlink,
-                                        is_junction,
-                                        is_mount_point,
-                                        is_hidden,
-                                        win_attrs,
-                                        logical_size,
-                                        allocated_size,
-                                        file_id: if is_dir { 0 } else { file_id },
-                                        mtime_secs,
-                                        ctime_secs,
-                                    });
+                                if is_dir {
+                                    local_dirs += 1;
+                                } else {
+                                    local_files += 1;
+                                    local_bytes += logical_size;
                                 }
+
+                                out.push(RawEntry {
+                                    name,
+                                    dir_token: NO_DIR_TOKEN,
+                                    is_dir,
+                                    is_symlink,
+                                    is_junction,
+                                    is_mount_point,
+                                    is_hidden,
+                                    win_attrs,
+                                    logical_size,
+                                    allocated_size,
+                                    file_id: if is_dir { 0 } else { file_id },
+                                    mtime_secs,
+                                    ctime_secs,
+                                });
                             }
                         }
                     }
@@ -878,13 +1321,19 @@ mod nt_query {
         }
 
         if local_files > 0 {
-            counters.files_scanned.fetch_add(local_files, Ordering::Relaxed);
+            counters
+                .files_scanned
+                .fetch_add(local_files, Ordering::Relaxed);
         }
         if local_dirs > 0 {
-            counters.dirs_scanned.fetch_add(local_dirs, Ordering::Relaxed);
+            counters
+                .dirs_scanned
+                .fetch_add(local_dirs, Ordering::Relaxed);
         }
         if local_bytes > 0 {
-            counters.bytes_scanned.fetch_add(local_bytes, Ordering::Relaxed);
+            counters
+                .bytes_scanned
+                .fetch_add(local_bytes, Ordering::Relaxed);
         }
 
         Some((out, access_denied))
@@ -1039,11 +1488,20 @@ fn read_dir_fast(
                     | (data.ftCreationTime.dwLowDateTime as u64);
                 let ctime_secs = filetime_to_unix_secs(cft);
 
-                let full_str = format!(r"{trimmed}\{name}");
                 let excluded = if is_dir {
-                    filters.is_dir_excluded(&name, &full_str)
-                } else {
+                    if filters.has_dir_filters() {
+                        let full_str = format!(r"{trimmed}\{name}");
+                        filters.is_dir_excluded(&name, &full_str)
+                    } else {
+                        false
+                    }
+                } else if !filters.has_any_file_filters() {
+                    false
+                } else if filters.has_file_path_filters() {
+                    let full_str = format!(r"{trimmed}\{name}");
                     filters.is_file_excluded(&name, &full_str, logical_size, mtime_secs, ctime_secs)
+                } else {
+                    filters.is_file_excluded(&name, "", logical_size, mtime_secs, ctime_secs)
                 };
 
                 if !excluded {
@@ -1060,6 +1518,7 @@ fn read_dir_fast(
                     }
                     out.push(RawEntry {
                         name,
+                        dir_token: NO_DIR_TOKEN,
                         is_dir,
                         is_symlink,
                         is_junction: false,
@@ -1086,18 +1545,23 @@ fn read_dir_fast(
     }
 
     if local_files > 0 {
-        counters.files_scanned.fetch_add(local_files, Ordering::Relaxed);
+        counters
+            .files_scanned
+            .fetch_add(local_files, Ordering::Relaxed);
     }
     if local_dirs > 0 {
-        counters.dirs_scanned.fetch_add(local_dirs, Ordering::Relaxed);
+        counters
+            .dirs_scanned
+            .fetch_add(local_dirs, Ordering::Relaxed);
     }
     if local_bytes > 0 {
-        counters.bytes_scanned.fetch_add(local_bytes, Ordering::Relaxed);
+        counters
+            .bytes_scanned
+            .fetch_add(local_bytes, Ordering::Relaxed);
     }
     (out, false)
 }
 
-#[cfg(windows)]
 #[inline]
 pub(crate) fn filetime_to_unix_secs(ft: u64) -> i64 {
     const WINDOWS_TICK: u64 = 10_000_000;
@@ -1163,12 +1627,21 @@ fn read_dir_fast(
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let full_str = dir.join(&name).to_string_lossy().into_owned();
 
         let excluded = if is_dir {
-            filters.is_dir_excluded(&name, &full_str)
-        } else {
+            if filters.has_dir_filters() {
+                let full_str = dir.join(&name).to_string_lossy().into_owned();
+                filters.is_dir_excluded(&name, &full_str)
+            } else {
+                false
+            }
+        } else if !filters.has_any_file_filters() {
+            false
+        } else if filters.has_file_path_filters() {
+            let full_str = dir.join(&name).to_string_lossy().into_owned();
             filters.is_file_excluded(&name, &full_str, logical_size, mtime_secs, ctime_secs)
+        } else {
+            filters.is_file_excluded(&name, "", logical_size, mtime_secs, ctime_secs)
         };
         if excluded {
             continue;
@@ -1195,6 +1668,7 @@ fn read_dir_fast(
         }
         out.push(RawEntry {
             name,
+            dir_token: NO_DIR_TOKEN,
             is_dir,
             is_symlink,
             is_junction: false,
@@ -1209,8 +1683,79 @@ fn read_dir_fast(
         });
     }
 
-    counters.files_scanned.fetch_add(local_files, Ordering::Relaxed);
-    counters.dirs_scanned.fetch_add(local_dirs, Ordering::Relaxed);
-    counters.bytes_scanned.fetch_add(local_bytes, Ordering::Relaxed);
+    counters
+        .files_scanned
+        .fetch_add(local_files, Ordering::Relaxed);
+    counters
+        .dirs_scanned
+        .fetch_add(local_dirs, Ordering::Relaxed);
+    counters
+        .bytes_scanned
+        .fetch_add(local_bytes, Ordering::Relaxed);
     (out, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_concurrent_multi_target_dfs_work_stealing_and_cancel() {
+        let d1 = tempdir().unwrap();
+        let d2 = tempdir().unwrap();
+
+        // Build nested subtrees across two targets so both local DFS and global work-stealing trigger
+        for i in 0..8 {
+            let p1 = d1.path().join(format!("branch_{i}/sub_a/deep"));
+            std::fs::create_dir_all(&p1).unwrap();
+            std::fs::write(p1.join(format!("file_{i}.bin")), vec![i as u8; 1024]).unwrap();
+
+            let p2 = d2.path().join(format!("share_{i}/nested"));
+            std::fs::create_dir_all(&p2).unwrap();
+            std::fs::write(p2.join(format!("doc_{i}.txt")), vec![b'x'; 512]).unwrap();
+        }
+
+        let mut tree = ScanTree::with_capacity(256);
+        let r1 = tree.add_root_target(d1.path());
+        let r2 = tree.add_root_target(d2.path());
+        let targets = vec![(r1, d1.path().to_path_buf()), (r2, d2.path().to_path_buf())];
+
+        let filters = Arc::new(CompiledFilters::default());
+        let policy = WalkerPolicy::from(&ScanConfig::default());
+        let counters = Arc::new(WalkerCounters::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pause_gate = Arc::new(PauseGate::new());
+        let io_cancel = Arc::new(IoCancelRegistry::new());
+
+        scan_targets_parallel(
+            &mut tree,
+            &targets,
+            &filters,
+            policy,
+            6,
+            &counters,
+            &cancel,
+            &pause_gate,
+            &io_cancel,
+        );
+        tree.recompute_aggregates();
+
+        assert_eq!(tree.summary().total_files, 16);
+        assert_eq!(tree.summary().total_logical_bytes, 8 * 1024 + 8 * 512);
+
+        // Verify PauseGate wakes immediately on cancel without hanging
+        let pg = Arc::new(PauseGate::new());
+        let c = Arc::new(AtomicBool::new(false));
+        pg.set_paused(true);
+        let pg_clone = Arc::clone(&pg);
+        let c_clone = Arc::clone(&c);
+        let t = std::thread::spawn(move || {
+            pg_clone.wait_if_paused(&c_clone);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        c.store(true, Ordering::Relaxed);
+        pg.wake_all();
+        t.join().unwrap();
+    }
 }

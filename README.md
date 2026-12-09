@@ -1,19 +1,24 @@
-# MediaStat v0.3
+# MediaStat v0.3.1
 
-High-speed disk space analyzer inspired by **WinDirStat (`master` / 2.10)** with **Advanced Search** and **SysAdmin tools**, written **100% in Rust** (native performance, memory-safe, GPU-accelerated with `egui`/`eframe` + `wgpu` Vulkan/DX12).
+High-speed disk space analyzer inspired by **WinDirStat (`master` / 2.10.1)** with **Advanced Search** and **SysAdmin tools**, written **100% in Rust** (native performance, memory-safe, GPU-accelerated with `egui`/`eframe` + `wgpu` Vulkan/DX12).
 
 ---
 
 ## Key Features
 
-### 1. Faithful WinDirStat Experience & Interactive Visualizations
-- **Native Multithreaded `ntdll!NtQueryDirectoryFile` Engine**:
-  - Queries **`FileIdFullDirectoryInformation` (class 38)** with automatic fallback to `FileFullDirectoryInformation` (class 2) and `FindFirstFileExW`, retrieving **logical size, allocated on-disk size (`AllocationSize`), and NTFS `FileId` in a single syscall** without extra `GetCompressedFileSizeW` calls.
-  - WinDirStat-matched thread-local buffers: **4 MiB on local drives** and **64 KiB on SMB/UNC network shares** (`FILE_OPEN_FOR_BACKUP_INTENT`).
+### 1. Ultra-Fast WinDirStat 2.10.1-Aligned Scanner Engine & Interactive Visualizations
+- **Native Multithreaded `ntdll!NtQueryDirectoryFile` DFS Work-Stealing Engine**:
+  - Queries **`FileIdFullDirectoryInformation` (class 38)** with automatic fallback to `FileFullDirectoryInformation` (class 2) and `FindFirstFileExW`, retrieving **logical size, allocated on-disk size (`AllocationSize`), `ctime`/`mtime`, and NTFS `FileId` in a single syscall** without extra `GetCompressedFileSizeW` calls.
+  - **Per-worker LIFO/DFS local stacks + shared FIFO work-stealing** with direct atomic `dir_token` worker descent (zero collector round-trip latency) and **concurrent multi-target scanning** across multiple drives, folders, or SMB shares simultaneously.
+  - **Zero-allocation hot path**: reusable thread-local **4 MiB local / 64 KiB SMB** directory buffers, fast ASCII UTF-16LE decoding with trailing-NUL trimming for non-compliant SMB/NAS servers, lazy path formatting only when path filters are active, and stack-based extension interning.
+  - **Adaptive storage-aware thread pool** (`0 = Auto` or `1–64` manual in *Options → General & Engine* and *Target Selector*): `8–32` on NVMe/SSD, `16` on SMB/NAS shares, `6` on USB/Removable, and `4` on rotational HDDs.
+  - **Instant cancellation & zero-sleep pause/resume**: Win32 **`CancelSynchronousIo`** interrupts blocked SMB/disk syscalls immediately on cancel, and a condition-variable `PauseGate` suspends/resumes workers with zero polling delay.
   - Accurate detection of **`IO_REPARSE_TAG_WOF`** (CompactOS), **NTFS Junctions vs. Mount Points** (`FSCTL_GET_REPARSE_POINT`), **OneDrive/Cloud Offline** anti-hydration protection, **`SeBackupPrivilege` / `SeRestorePrivilege`** activation, and configurable process priority (*Low*, *Normal*, *High*).
-  - Direct **NTFS `$MFT`** reader when running elevated as Administrator.
-- **NTFS Hardlink Deduplication by `(volume, FileId)`**:
-  - Prevents double-counting physical disk space (e.g., WinSxS, hardlinked backups) and exposes an expandable virtual **`<Hardlinks>`** container under each volume.
+- **Double-Buffered Parallel NTFS `$MFT` v2 Reader** *(when running elevated as Administrator)*:
+  - Queries `$MFT::$DATA` extents with dynamic buffer growth on `ERROR_MORE_DATA`, detects rotational HDDs via `StorageDeviceSeekPenaltyProperty`, and **sorts extents by physical disk LCN ascending** on HDDs for a single sequential elevator sweep (WinDirStat 2.10.1 PR #786).
+  - Streams **4 KiB page-aligned unbuffered reads** (`FILE_FLAG_NO_BUFFERING`, 16 MiB SSD / 8 MiB HDD) on a dedicated reader thread overlapping with **Rayon multi-core record parsing** into a flat-indexed arena (zero per-record `HashMap`s), merging **NTFS extension records (`BaseFileRecordNumber > 0`)**, multiple `$FILE_NAME` hardlinks, and resident `$REPARSE_POINT` (WOF/CompactOS, junctions, mount points, cloud).
+- **Zero-Overhead NTFS Hardlink Deduplication & Parent-Cached Aggregation**:
+  - Deduplicates hardlinks by `(volume, FileId)` with a 2-phase allocation-free pass (allocating groups only for true multi-link files), exposes an expandable virtual **`<Hardlinks>`** container, and aggregates bottom-up totals with a contiguous sibling parent-accumulator cache.
 - **Exact 3D Cushion Treemap (`CColorSpace::NormalizeColor` + 18 Official Colors)**:
   - **Official 18-color WinDirStat palette** (`WINDIRSTAT_PALETTE_18`) normalized via `make_bright_color(c, 0.6)` and assigned by descending byte rank per extension, with **3D mini-cushions** in the Extension List.
   - Exact `AddRidge` (scale-invariant slope) + `DrawCushion` (`lz = 10.0`, brightness `/ 0.6`, saturation `0–100%`, 1px Auto/RGB grid, configurable highlight color, 5 presets: `Classic`, `Calm`, `Flat`, `Pastel`, `HighContrast`), 4 layout styles (`Squarified`, `KDirStat`, `Hilbert`, `Moore`), and a **16×16 spatial grid** for O(1) hit-testing.

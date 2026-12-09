@@ -10,7 +10,7 @@ use crate::ntfs_mft::try_scan_ntfs_mft;
 use crate::permissions::resolve_owners_for_nodes;
 use crate::walker::{
     apply_process_priority, enable_backup_restore_privileges, scan_into_existing_dir,
-    scan_target_parallel, WalkerCounters, WalkerPolicy,
+    scan_targets_parallel, IoCancelRegistry, PauseGate, WalkerCounters, WalkerPolicy,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,8 @@ pub struct ScanProgress {
     pub dup_done: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
     pub pause: Arc<AtomicBool>,
+    pub pause_gate: Arc<PauseGate>,
+    pub io_cancel: Arc<IoCancelRegistry>,
 }
 
 impl Default for ScanProgress {
@@ -88,6 +90,8 @@ impl ScanProgress {
             dup_done: Arc::new(AtomicU64::new(0)),
             cancel: Arc::new(AtomicBool::new(false)),
             pause: Arc::new(AtomicBool::new(false)),
+            pause_gate: Arc::new(PauseGate::new()),
+            io_cancel: Arc::new(IoCancelRegistry::new()),
         }
     }
 
@@ -97,14 +101,17 @@ impl ScanProgress {
 
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.pause_gate.wake_all();
+        self.io_cancel.cancel_all_io();
     }
 
     pub fn set_paused(&self, paused: bool) {
         self.pause.store(paused, Ordering::Relaxed);
+        self.pause_gate.set_paused(paused);
     }
 
     pub fn is_paused(&self) -> bool {
-        self.pause.load(Ordering::Relaxed)
+        self.pause_gate.is_paused()
     }
 }
 
@@ -132,6 +139,7 @@ pub fn run_scan_pipeline(config: &ScanConfig, progress: &Arc<ScanProgress>) -> S
         .phase
         .store(ScanPhase::ScanningFilesystem as u8, Ordering::Relaxed);
 
+    let mut walker_targets = Vec::new();
     for target in &config.targets {
         if progress.cancel.load(Ordering::Relaxed) {
             break;
@@ -141,9 +149,12 @@ pub fn run_scan_pipeline(config: &ScanConfig, progress: &Arc<ScanProgress>) -> S
             match try_scan_ntfs_mft(
                 &mut tree,
                 target,
-                &config.excluded_dir_names,
+                &filters,
+                policy,
                 &progress.walker,
                 &progress.cancel,
+                &progress.pause_gate,
+                &progress.io_cancel,
             ) {
                 Ok(root_id) => {
                     if let Some(vs) = query_volume_space(target) {
@@ -155,33 +166,42 @@ pub fn run_scan_pipeline(config: &ScanConfig, progress: &Arc<ScanProgress>) -> S
                     }
                 }
                 Err(reason) => {
-                    tracing::info!("Fallback a Walker paralelo para {:?}: {}", target, reason);
+                    tracing::info!("Falling back to parallel walker for {:?}: {}", target, reason);
                 }
             }
         }
         if !used_mft {
-            let eng_lbl = if cfg!(windows) {
-                t(
-                    "NtQueryDirectoryFile (Multihilo)",
-                    "NtQueryDirectoryFile (Multi-threaded)",
-                )
-            } else {
-                t("Paralelo Multihilo", "Parallel Multi-threaded")
-            };
-            if !engines_used.contains(&eng_lbl) {
-                engines_used.push(eng_lbl);
+            let root_id = tree.add_root_target(target);
+            if let Some(vs) = query_volume_space(target) {
+                tree.volume_space.insert(root_id, vs);
             }
-            scan_target_parallel(
-                &mut tree,
-                target,
-                &filters,
-                policy,
-                config.scan_threads,
-                &progress.walker,
-                &progress.cancel,
-                &progress.pause,
-            );
+            walker_targets.push((root_id, target.clone()));
         }
+    }
+
+    if !walker_targets.is_empty() && !progress.cancel.load(Ordering::Relaxed) {
+        let eng_lbl = if cfg!(windows) {
+            t(
+                "NtQueryDirectoryFile (Multihilo)",
+                "NtQueryDirectoryFile (Multi-threaded)",
+            )
+        } else {
+            t("Paralelo Multihilo", "Parallel Multi-threaded")
+        };
+        if !engines_used.contains(&eng_lbl) {
+            engines_used.push(eng_lbl);
+        }
+        scan_targets_parallel(
+            &mut tree,
+            &walker_targets,
+            &filters,
+            policy,
+            config.scan_threads,
+            &progress.walker,
+            &progress.cancel,
+            &progress.pause_gate,
+            &progress.io_cancel,
+        );
     }
 
     // =========================================================================
@@ -278,7 +298,8 @@ pub fn rescan_directory_node(
         config.scan_threads,
         &progress.walker,
         &progress.cancel,
-        &progress.pause,
+        &progress.pause_gate,
+        &progress.io_cancel,
     );
 
     if let Some(vs) = query_volume_space(&dir_path) {

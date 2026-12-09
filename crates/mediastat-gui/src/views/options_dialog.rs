@@ -234,6 +234,37 @@ impl OptionsDialogState {
                 ui.selectable_value(&mut s.process_priority, pr, pr.label());
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(
+                "Hilos de escaneo (0 = Automático):",
+                "Scan worker threads (0 = Auto):",
+            ));
+            ui.add(
+                egui::DragValue::new(&mut s.scan_threads)
+                    .range(0..=64)
+                    .speed(0.2),
+            );
+            if s.scan_threads == 0 {
+                ui.label(
+                    RichText::new(t(
+                        "Auto (NVMe/SSD: 8–32 · SMB/NAS: 16 · USB: 6 · HDD: 4)",
+                        "Auto (NVMe/SSD: 8–32 · SMB/NAS: 16 · USB: 6 · HDD: 4)",
+                    ))
+                    .small()
+                    .weak(),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        s.scan_threads,
+                        t("hilos fijos", "fixed threads")
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+        });
         ui.checkbox(
             &mut s.use_backup_restore_privilege,
             t(

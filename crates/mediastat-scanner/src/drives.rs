@@ -26,11 +26,11 @@ impl DriveMediaType {
     pub fn recommended_threads(self) -> usize {
         let cores = num_cpus::get().max(2);
         match self {
-            Self::SsdOrNvme => (cores * 2).clamp(4, 32),
-            Self::HddRotational => 2,
-            Self::NetworkShare => 6,
-            Self::Removable => 4,
-            Self::Unknown => cores.clamp(4, 16),
+            Self::SsdOrNvme => (cores * 2).clamp(8, 32),
+            Self::HddRotational => 4,
+            Self::NetworkShare => 16,
+            Self::Removable => 6,
+            Self::Unknown => cores.clamp(6, 16),
         }
     }
 }
@@ -156,6 +156,21 @@ pub fn detect_path_media_type(path: &Path) -> DriveMediaType {
         }
     }
     DriveMediaType::Unknown
+}
+
+/// Return `true` when the given Windows drive letter is backed by a rotational HDD
+/// (`StorageDeviceSeekPenaltyProperty` reports `IncursSeekPenalty != 0`).
+pub fn is_rotational_drive(letter: char) -> bool {
+    #[cfg(windows)]
+    {
+        windows_impl::detect_drive_media_type(letter.to_ascii_uppercase())
+            == DriveMediaType::HddRotational
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = letter;
+        false
+    }
 }
 
 pub fn whole_volume_drive_letter(path: &Path) -> Option<char> {
