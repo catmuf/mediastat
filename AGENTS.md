@@ -19,4 +19,5 @@
 ## Remote & Pushing
 - Primary remote (`origin`): `git@github.com:catmuf/mediastat.git`
 - Default branch: `main`
-- Before pushing Rust code changes, verify the workspace builds and passes tests (`cargo test --workspace`) and check `git status` to ensure no build artifacts or temporary files are staged.
+- **Always commit and push every completed change**: After finishing any requested repository modification (code, docs, config, or rules), automatically create a clean atomic Conventional Commit (with synchronized `README.md` and version bump when applicable) and run `git push origin main` without waiting to be asked.
+- Before committing and pushing Rust code changes, verify the workspace passes `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, and check `git status` to ensure no build artifacts or temporary files are staged. Never push failing builds or unrequested work.
