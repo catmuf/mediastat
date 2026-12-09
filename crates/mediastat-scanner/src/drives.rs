@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use mediastat_core::{t, VolumeSpaceInfo};
+use mediastat_core::{t, ScanThreadProfile, VolumeSpaceInfo};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,12 +24,17 @@ impl DriveMediaType {
     }
 
     pub fn recommended_threads(self) -> usize {
+        self.threads_for_profile(&ScanThreadProfile::default())
+    }
+
+    /// Resolve worker thread count for this drive medium using the user's configured `ScanThreadProfile`.
+    pub fn threads_for_profile(self, profile: &ScanThreadProfile) -> usize {
         let cores = num_cpus::get().max(2);
         match self {
-            Self::SsdOrNvme => (cores * 2).clamp(8, 32),
-            Self::HddRotational => 4,
-            Self::NetworkShare => 16,
-            Self::Removable => 6,
+            Self::SsdOrNvme => profile.resolved_ssd(cores),
+            Self::HddRotational => profile.hdd_rotational.clamp(1, 64),
+            Self::NetworkShare => profile.smb_nas.clamp(1, 64),
+            Self::Removable => profile.usb_removable.clamp(1, 64),
             Self::Unknown => cores.clamp(6, 16),
         }
     }
@@ -463,5 +468,33 @@ mod windows_impl {
             });
         }
         drives
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_drive_media_type_threads_for_profile() {
+        let custom = ScanThreadProfile {
+            ssd_nvme: 20,
+            smb_nas: 24,
+            usb_removable: 8,
+            hdd_rotational: 2,
+        };
+        assert_eq!(DriveMediaType::SsdOrNvme.threads_for_profile(&custom), 20);
+        assert_eq!(DriveMediaType::NetworkShare.threads_for_profile(&custom), 24);
+        assert_eq!(DriveMediaType::Removable.threads_for_profile(&custom), 8);
+        assert_eq!(DriveMediaType::HddRotational.threads_for_profile(&custom), 2);
+
+        let def = ScanThreadProfile::default();
+        assert_eq!(
+            DriveMediaType::SsdOrNvme.threads_for_profile(&def),
+            DriveMediaType::SsdOrNvme.recommended_threads()
+        );
+        assert_eq!(DriveMediaType::NetworkShare.threads_for_profile(&def), 16);
+        assert_eq!(DriveMediaType::Removable.threads_for_profile(&def), 6);
+        assert_eq!(DriveMediaType::HddRotational.threads_for_profile(&def), 4);
     }
 }

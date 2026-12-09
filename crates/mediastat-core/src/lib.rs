@@ -28,7 +28,7 @@ pub use i18n::{active_language, set_active_language, t, t_for, Language};
 pub use profile::ScanConfig;
 pub use settings::{
     AppSettings, CleanupRefreshPolicy, LayoutAxis, LayoutDef, LayoutPaneKind, ProcessPriority,
-    SizeMetric, StorageTierConfig, TreemapLayoutStyle, TreemapOptions, TreemapPreset,
-    UserCleanupAction, VisualizationKind, VizColorMode, VizColorPalette, VolumeColorOverrides,
-    WindowLayoutPreset,
+    ScanThreadProfile, SizeMetric, StorageTierConfig, TreemapLayoutStyle, TreemapOptions,
+    TreemapPreset, UserCleanupAction, VisualizationKind, VizColorMode, VizColorPalette,
+    VolumeColorOverrides, WindowLayoutPreset,
 };

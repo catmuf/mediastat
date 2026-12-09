@@ -360,10 +360,12 @@ impl MediaStatApp {
             return;
         }
         let dir_label = self.tree.resolve_path(target_dir).to_string_lossy().into_owned();
-        let cfg = self.last_scan_config.clone().unwrap_or_else(|| ScanConfig {
+        let mut cfg = self.last_scan_config.clone().unwrap_or_else(|| ScanConfig {
             filter_config: self.settings.filter_config.clone(),
             ..Default::default()
         });
+        cfg.scan_threads = self.settings.scan_threads;
+        cfg.scan_thread_profile = self.settings.scan_thread_profile;
         let mut tree_clone = self.tree.clone();
         let progress = Arc::new(ScanProgress::new());
         let prog_clone = Arc::clone(&progress);

@@ -7,7 +7,7 @@ use ahash::AHashMap;
 use crossbeam_channel::bounded;
 use mediastat_core::{
     CompiledFilters, IssueKind, NodeFlags, NodeId, ProcessPriority, ScanConfig, ScanIssue,
-    ScanTree, WinAttrs,
+    ScanThreadProfile, ScanTree, WinAttrs,
 };
 use parking_lot::{Condvar, Mutex};
 
@@ -344,6 +344,7 @@ pub fn scan_target_parallel(
     filters: &Arc<CompiledFilters>,
     policy: WalkerPolicy,
     requested_threads: usize,
+    thread_profile: &ScanThreadProfile,
     counters: &Arc<WalkerCounters>,
     cancel: &Arc<AtomicBool>,
     pause_gate: &Arc<PauseGate>,
@@ -360,6 +361,7 @@ pub fn scan_target_parallel(
         filters,
         policy,
         requested_threads,
+        thread_profile,
         counters,
         cancel,
         pause_gate,
@@ -377,6 +379,7 @@ pub fn scan_into_existing_dir(
     filters: &Arc<CompiledFilters>,
     policy: WalkerPolicy,
     requested_threads: usize,
+    thread_profile: &ScanThreadProfile,
     counters: &Arc<WalkerCounters>,
     cancel: &Arc<AtomicBool>,
     pause_gate: &Arc<PauseGate>,
@@ -389,6 +392,7 @@ pub fn scan_into_existing_dir(
         filters,
         policy,
         requested_threads,
+        thread_profile,
         counters,
         cancel,
         pause_gate,
@@ -405,6 +409,7 @@ pub fn scan_targets_parallel(
     filters: &Arc<CompiledFilters>,
     policy: WalkerPolicy,
     requested_threads: usize,
+    thread_profile: &ScanThreadProfile,
     counters: &Arc<WalkerCounters>,
     cancel: &Arc<AtomicBool>,
     pause_gate: &Arc<PauseGate>,
@@ -414,14 +419,14 @@ pub fn scan_targets_parallel(
         return;
     }
 
-    let mut max_auto_threads = 4usize;
+    let mut max_auto_threads = 1usize;
     let mut target_ctxs = Vec::with_capacity(targets.len());
     let mut initial_items = Vec::with_capacity(targets.len());
     let mut token_to_node: Vec<Option<NodeId>> = Vec::with_capacity(targets.len().max(1024));
 
     for (idx, (root_id, root_path)) in targets.iter().enumerate() {
         let media_type = detect_path_media_type(root_path);
-        max_auto_threads = max_auto_threads.max(media_type.recommended_threads());
+        max_auto_threads = max_auto_threads.max(media_type.threads_for_profile(thread_profile));
         let is_remote = matches!(media_type, DriveMediaType::NetworkShare);
         target_ctxs.push(TargetScanCtx {
             cluster_size: query_cluster_size(root_path),
@@ -1734,6 +1739,7 @@ mod tests {
             &filters,
             policy,
             6,
+            &ScanThreadProfile::default(),
             &counters,
             &cancel,
             &pause_gate,

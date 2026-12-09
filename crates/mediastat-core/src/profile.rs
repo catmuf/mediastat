@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::filtering::FilterConfig;
-use crate::settings::ProcessPriority;
+use crate::settings::{ProcessPriority, ScanThreadProfile};
 
 /// Full configuration for launching a high-speed WinDirStat-style scan job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,8 +22,11 @@ pub struct ScanConfig {
     pub duplicate_min_size_bytes: u64,
     /// Resolve NTFS/SMB file owner (`DOMAIN\user`) during scan (off by default for speed; also available on demand).
     pub resolve_owners_during_scan: bool,
-    /// Max worker threads for filesystem traversal (0 = auto based on storage medium).
+    /// Max worker threads for filesystem traversal (0 = auto per storage medium via `scan_thread_profile`).
     pub scan_threads: usize,
+    /// Per-storage-medium worker thread profile used when `scan_threads == 0`.
+    #[serde(default)]
+    pub scan_thread_profile: ScanThreadProfile,
     /// Deduplicate NTFS hardlinks by `FileId` (WinDirStat `ProcessHardlinks`, default true).
     #[serde(default = "default_true_scan")]
     pub process_hardlinks: bool,
@@ -67,6 +70,7 @@ impl Default for ScanConfig {
             duplicate_min_size_bytes: 64 * 1024,
             resolve_owners_during_scan: false,
             scan_threads: 0,
+            scan_thread_profile: ScanThreadProfile::default(),
             process_hardlinks: true,
             use_backup_restore: true,
             process_priority: ProcessPriority::Normal,

@@ -295,6 +295,70 @@ fn default_tree_cols() -> [bool; 12] {
 fn default_search_max() -> usize {
     25_000
 }
+fn default_threads_smb() -> usize {
+    16
+}
+fn default_threads_usb() -> usize {
+    6
+}
+fn default_threads_hdd() -> usize {
+    4
+}
+
+/// Per-storage-medium worker thread counts used when global `scan_threads == 0` (Auto).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanThreadProfile {
+    /// NVMe / SSD local drives (`0` = dynamic CPU-scaled Auto `(cores * 2).clamp(8, 32)`, `1..=64` = fixed).
+    #[serde(default)]
+    pub ssd_nvme: usize,
+    /// SMB / UNC network shares & NAS (default: `16`, range `1..=64`).
+    #[serde(default = "default_threads_smb")]
+    pub smb_nas: usize,
+    /// USB / Removable drives (default: `6`, range `1..=64`).
+    #[serde(default = "default_threads_usb")]
+    pub usb_removable: usize,
+    /// Rotational HDD drives (default: `4`, range `1..=64`).
+    #[serde(default = "default_threads_hdd")]
+    pub hdd_rotational: usize,
+}
+
+impl Default for ScanThreadProfile {
+    fn default() -> Self {
+        Self {
+            ssd_nvme: 0,
+            smb_nas: default_threads_smb(),
+            usb_removable: default_threads_usb(),
+            hdd_rotational: default_threads_hdd(),
+        }
+    }
+}
+
+impl ScanThreadProfile {
+    pub const DEFAULT_SMB: usize = 16;
+    pub const DEFAULT_USB: usize = 6;
+    pub const DEFAULT_HDD: usize = 4;
+
+    /// Built-in automatic thread count for NVMe/SSD based on logical CPU cores.
+    #[inline]
+    pub fn auto_ssd_threads(logical_cores: usize) -> usize {
+        (logical_cores.max(2) * 2).clamp(8, 32)
+    }
+
+    /// Resolve effective NVMe/SSD thread count (`0` -> dynamic CPU-scaled Auto, else clamped `1..=64`).
+    #[inline]
+    pub fn resolved_ssd(&self, logical_cores: usize) -> usize {
+        if self.ssd_nvme == 0 {
+            Self::auto_ssd_threads(logical_cores)
+        } else {
+            self.ssd_nvme.clamp(1, 64)
+        }
+    }
+
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 /// Configurable Cushion Treemap & Visualization options (exact parity with `CTreeMap::Options`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1039,9 +1103,12 @@ pub struct AppSettings {
     pub use_backup_restore_privilege: bool,
     #[serde(default)]
     pub process_priority: ProcessPriority,
-    /// Directory scanner worker thread count (`0` = automatic by storage type, `1..=64` = manual).
+    /// Directory scanner worker thread count (`0` = automatic per storage type, `1..=64` = global fixed override).
     #[serde(default)]
     pub scan_threads: usize,
+    /// Per-storage-medium scanner worker thread profile used when `scan_threads == 0`.
+    #[serde(default)]
+    pub scan_thread_profile: ScanThreadProfile,
     #[serde(default = "default_true")]
     pub exclude_junctions: bool,
     #[serde(default = "default_true")]
@@ -1099,6 +1166,7 @@ impl Default for AppSettings {
             use_backup_restore_privilege: true,
             process_priority: ProcessPriority::Normal,
             scan_threads: 0,
+            scan_thread_profile: ScanThreadProfile::default(),
             exclude_junctions: true,
             exclude_symlinks_dir: true,
             exclude_symlinks_file: true,
@@ -1335,5 +1403,41 @@ mod tests {
             VizColorMode::ByCategory.label_for(Language::Es),
             VizColorMode::ByCategory.label_for(Language::En)
         );
+    }
+
+    #[test]
+    fn test_scan_thread_profile_defaults_resolution_and_backward_compat() {
+        let def = ScanThreadProfile::default();
+        assert!(def.is_default());
+        assert_eq!(def.ssd_nvme, 0);
+        assert_eq!(def.smb_nas, 16);
+        assert_eq!(def.usb_removable, 6);
+        assert_eq!(def.hdd_rotational, 4);
+        assert_eq!(def.resolved_ssd(2), 8);
+        assert_eq!(def.resolved_ssd(8), 16);
+        assert_eq!(def.resolved_ssd(32), 32);
+
+        let custom = ScanThreadProfile {
+            ssd_nvme: 24,
+            smb_nas: 20,
+            usb_removable: 8,
+            hdd_rotational: 2,
+        };
+        assert!(!custom.is_default());
+        assert_eq!(custom.resolved_ssd(8), 24);
+
+        let s = AppSettings {
+            scan_thread_profile: custom,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let restored: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.scan_thread_profile, custom);
+
+        // Legacy settings.json missing `scan_thread_profile` must fall back cleanly to defaults
+        let mut val = serde_json::to_value(&s).unwrap();
+        val.as_object_mut().unwrap().remove("scan_thread_profile");
+        let legacy: AppSettings = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.scan_thread_profile, ScanThreadProfile::default());
     }
 }

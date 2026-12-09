@@ -86,6 +86,7 @@ impl TargetSelectorState {
             duplicate_min_size_bytes: 64 * 1024,
             resolve_owners_during_scan: self.resolve_owners,
             scan_threads: settings.scan_threads,
+            scan_thread_profile: settings.scan_thread_profile,
             process_hardlinks: settings.process_hardlinks,
             use_backup_restore: settings.use_backup_restore_privilege,
             process_priority: settings.process_priority,
@@ -475,10 +476,17 @@ impl TargetSelectorState {
             );
             self.scan_threads = settings.scan_threads;
             if settings.scan_threads == 0 {
+                let cores = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(8);
+                let p = settings.scan_thread_profile;
+                let ssd_val = p.resolved_ssd(cores);
                 ui.label(
-                    RichText::new(t(
-                        "Auto (SSD: 8–32 · SMB: 16 · USB: 6 · HDD: 4)",
-                        "Auto (SSD: 8–32 · SMB: 16 · USB: 6 · HDD: 4)",
+                    RichText::new(format!(
+                        "Auto (SSD: {ssd_val} · SMB: {} · USB: {} · HDD: {})",
+                        p.smb_nas.clamp(1, 64),
+                        p.usb_removable.clamp(1, 64),
+                        p.hdd_rotational.clamp(1, 64),
                     ))
                     .small()
                     .weak(),

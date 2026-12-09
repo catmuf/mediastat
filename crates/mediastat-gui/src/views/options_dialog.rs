@@ -6,8 +6,8 @@
 use egui::{Color32, Pos2, RichText, Stroke, TextureHandle, Ui};
 use mediastat_core::{
     t, AgeComparison, AppSettings, CleanupRefreshPolicy, CompiledFilters, Language,
-    ProcessPriority, SizeComparison, SizeMetric, TreemapLayoutStyle, TreemapPreset,
-    UserCleanupAction, VizColorMode, VizColorPalette, VolumeColorOverrides,
+    ProcessPriority, ScanThreadProfile, SizeComparison, SizeMetric, TreemapLayoutStyle,
+    TreemapPreset, UserCleanupAction, VizColorMode, VizColorPalette, VolumeColorOverrides,
     WINDIRSTAT_TREE_DEPTH_8,
 };
 
@@ -244,26 +244,108 @@ impl OptionsDialogState {
                     .range(0..=64)
                     .speed(0.2),
             );
-            if s.scan_threads == 0 {
-                ui.label(
-                    RichText::new(t(
-                        "Auto (NVMe/SSD: 8–32 · SMB/NAS: 16 · USB: 6 · HDD: 4)",
-                        "Auto (NVMe/SSD: 8–32 · SMB/NAS: 16 · USB: 6 · HDD: 4)",
-                    ))
-                    .small()
-                    .weak(),
-                );
-            } else {
+            if s.scan_threads > 0 {
                 ui.label(
                     RichText::new(format!(
-                        "{} {}",
+                        "{} {} ·",
                         s.scan_threads,
                         t("hilos fijos", "fixed threads")
                     ))
                     .small()
-                    .weak(),
+                    .strong(),
                 );
             }
+            ui.label(
+                RichText::new(t(
+                    "Por defecto (NVMe/SSD: 8–32 · SMB/NAS: 16 · USB: 6 · HDD: 4)",
+                    "Defaults (NVMe/SSD: 8–32 · SMB/NAS: 16 · USB: 6 · HDD: 4)",
+                ))
+                .small()
+                .weak(),
+            );
+            let is_modified = s.scan_threads != 0 || !s.scan_thread_profile.is_default();
+            if ui
+                .add_enabled(
+                    is_modified,
+                    egui::Button::new(
+                        RichText::new(t("↺ Por defecto", "↺ Reset defaults")).small(),
+                    ),
+                )
+                .on_hover_text(t(
+                    "Restablecer hilos globales y por tipo de unidad a los valores recomendados por defecto",
+                    "Reset global and per-drive-type thread counts to recommended defaults",
+                ))
+                .clicked()
+            {
+                s.scan_threads = 0;
+                s.scan_thread_profile = ScanThreadProfile::default();
+            }
+        });
+
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        let auto_ssd = ScanThreadProfile::auto_ssd_threads(logical_cores);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(12.0);
+            ui.add_enabled_ui(s.scan_threads == 0, |ui| {
+                ui.label(RichText::new("NVMe/SSD:").small());
+                ui.add(
+                    egui::DragValue::new(&mut s.scan_thread_profile.ssd_nvme)
+                        .range(0..=64)
+                        .speed(0.2)
+                        .custom_formatter(move |v, _| {
+                            if v as usize == 0 {
+                                format!("Auto ({auto_ssd})")
+                            } else {
+                                format!("{}", v as usize)
+                            }
+                        })
+                        .custom_parser(|text| {
+                            let trimmed = text.trim();
+                            if trimmed.is_empty()
+                                || trimmed.to_ascii_lowercase().starts_with("auto")
+                            {
+                                Some(0.0)
+                            } else {
+                                trimmed.parse::<f64>().ok()
+                            }
+                        }),
+                )
+                .on_hover_text(t(
+                    "0 = Automático dinámico según núcleos de CPU (8–32), o un número fijo 1–64",
+                    "0 = Dynamic CPU-scaled Auto (8–32), or a fixed thread count 1–64",
+                ));
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("SMB/NAS:").small());
+                ui.add(
+                    egui::DragValue::new(&mut s.scan_thread_profile.smb_nas)
+                        .range(1..=64)
+                        .speed(0.2),
+                );
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("USB:").small());
+                ui.add(
+                    egui::DragValue::new(&mut s.scan_thread_profile.usb_removable)
+                        .range(1..=64)
+                        .speed(0.2),
+                );
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("HDD:").small());
+                ui.add(
+                    egui::DragValue::new(&mut s.scan_thread_profile.hdd_rotational)
+                        .range(1..=64)
+                        .speed(0.2),
+                );
+            })
+            .response
+            .on_disabled_hover_text(t(
+                "Pon 'Hilos de escaneo' a 0 (Automático) para aplicar los valores individuales por tipo de unidad",
+                "Set 'Scan worker threads' to 0 (Auto) to use individual per-drive-type thread counts",
+            ));
         });
         ui.checkbox(
             &mut s.use_backup_restore_privilege,

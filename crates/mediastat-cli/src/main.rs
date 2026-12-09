@@ -139,11 +139,12 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let saved_settings = AppSettings::load_or_default();
     let active_lang = cli
         .lang
         .as_deref()
         .and_then(Language::from_code)
-        .unwrap_or_else(|| AppSettings::load_or_default().language);
+        .unwrap_or(saved_settings.language);
     set_active_language(active_lang);
 
     match cli.command {
@@ -203,6 +204,7 @@ fn main() -> Result<()> {
                 sparse_duplicate_hash: sparse_dupes,
                 resolve_owners_during_scan: scan_owners,
                 scan_threads: threads,
+                scan_thread_profile: saved_settings.scan_thread_profile,
                 ..Default::default()
             };
 

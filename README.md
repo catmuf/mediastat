@@ -1,4 +1,4 @@
-# MediaStat v0.3.1
+# MediaStat v0.3.2
 
 High-speed disk space analyzer inspired by **WinDirStat (`master` / 2.10.1)** with **Advanced Search** and **SysAdmin tools**, written **100% in Rust** (native performance, memory-safe, GPU-accelerated with `egui`/`eframe` + `wgpu` Vulkan/DX12).
 
@@ -11,7 +11,7 @@ High-speed disk space analyzer inspired by **WinDirStat (`master` / 2.10.1)** wi
   - Queries **`FileIdFullDirectoryInformation` (class 38)** with automatic fallback to `FileFullDirectoryInformation` (class 2) and `FindFirstFileExW`, retrieving **logical size, allocated on-disk size (`AllocationSize`), `ctime`/`mtime`, and NTFS `FileId` in a single syscall** without extra `GetCompressedFileSizeW` calls.
   - **Per-worker LIFO/DFS local stacks + shared FIFO work-stealing** with direct atomic `dir_token` worker descent (zero collector round-trip latency) and **concurrent multi-target scanning** across multiple drives, folders, or SMB shares simultaneously.
   - **Zero-allocation hot path**: reusable thread-local **4 MiB local / 64 KiB SMB** directory buffers, fast ASCII UTF-16LE decoding with trailing-NUL trimming for non-compliant SMB/NAS servers, lazy path formatting only when path filters are active, and stack-based extension interning.
-  - **Adaptive storage-aware thread pool** (`0 = Auto` or `1–64` manual in *Options → General & Engine* and *Target Selector*): `8–32` on NVMe/SSD, `16` on SMB/NAS shares, `6` on USB/Removable, and `4` on rotational HDDs.
+  - **Adaptive & customizable per-drive-type thread pool** (`0 = Auto` or `1–64` global override, plus independent per-media-type thread fields for **NVMe/SSD**, **SMB/NAS**, **USB**, and **HDD** with one-click *Reset defaults* in *Options → General & Engine*): defaults to `8–32` on NVMe/SSD, `16` on SMB/NAS shares, `6` on USB/Removable, and `4` on rotational HDDs.
   - **Instant cancellation & zero-sleep pause/resume**: Win32 **`CancelSynchronousIo`** interrupts blocked SMB/disk syscalls immediately on cancel, and a condition-variable `PauseGate` suspends/resumes workers with zero polling delay.
   - Accurate detection of **`IO_REPARSE_TAG_WOF`** (CompactOS), **NTFS Junctions vs. Mount Points** (`FSCTL_GET_REPARSE_POINT`), **OneDrive/Cloud Offline** anti-hydration protection, **`SeBackupPrivilege` / `SeRestorePrivilege`** activation, and configurable process priority (*Low*, *Normal*, *High*).
 - **Double-Buffered Parallel NTFS `$MFT` v2 Reader** *(when running elevated as Administrator)*:
