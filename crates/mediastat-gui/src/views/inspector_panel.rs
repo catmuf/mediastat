@@ -2,8 +2,9 @@ use ahash::AHashSet;
 use egui::{Modifiers, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{
-    format_bytes, format_count, format_timestamp_opts, is_previewable_image_ext, t, AppSettings,
-    ExtensionInfo, FileCategory, NodeFlags, NodeId, ScanTree, SizeMetric, TreemapOptions,
+    format_bitrate_kbps, format_bytes, format_count, format_duration_ms, format_fps_x100,
+    format_timestamp_opts, is_previewable_image_ext, t, AppSettings, ExtensionInfo, FileCategory,
+    MediaKind, NodeFlags, NodeId, ScanTree, SizeMetric, TreemapOptions,
 };
 use mediastat_scanner::{resolve_owner_single, resolve_to_unc_path};
 
@@ -2301,6 +2302,30 @@ impl RightPanelState {
                         show_seconds,
                     ));
                     ui.end_row();
+                    if let Some(m) = tree.media_meta.get(&nid) {
+                        ui.strong(t("Resolución:", "Resolution:"));
+                        ui.label(format!(
+                            "{} ({})",
+                            m.resolution_string(),
+                            m.mp_orientation_summary()
+                        ));
+                        ui.end_row();
+                        ui.strong(t("Códec / Color:", "Codec / Color:"));
+                        ui.label(m.codec_color_summary());
+                        ui.end_row();
+                        if m.kind == MediaKind::Video {
+                            ui.strong(t("Duración:", "Duration:"));
+                            ui.label(format_duration_ms(m.duration_ms));
+                            ui.end_row();
+                            ui.strong("FPS / Bitrate:");
+                            ui.label(format!(
+                                "{} fps · {}",
+                                format_fps_x100(m.fps_x100),
+                                format_bitrate_kbps(m.bitrate_kbps)
+                            ));
+                            ui.end_row();
+                        }
+                    }
                 });
 
             ui.add_space(8.0);

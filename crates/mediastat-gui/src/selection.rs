@@ -71,6 +71,8 @@ pub enum NodeAction {
     RefreshSelected(NodeId),
     ExportNodes(Vec<NodeId>),
     ExcludeNodes(Vec<NodeId>),
+    AnalyzeMedia(Vec<NodeId>),
+    CancelMediaAnalysis,
 
     // SysAdmin / Cleanup (guarded by Read-Only safety lock)
     MoveNodes(Vec<NodeId>),

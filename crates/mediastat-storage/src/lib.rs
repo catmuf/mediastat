@@ -5,10 +5,12 @@ pub mod snapshot;
 pub mod xlsx_export;
 
 pub use diff::{compute_diff, FolderDelta, SnapshotDiff};
-pub use export::{export_nodes, export_nodes_with_cost, ExportFormat};
+pub use export::{
+    export_audit_issues, export_nodes, export_nodes_with_cost, AuditExportFormat, ExportFormat,
+};
 pub use html_report::write_executive_html_report;
 pub use snapshot::{load_csv_snapshot, load_snapshot, save_snapshot};
-pub use xlsx_export::write_xlsx_report;
+pub use xlsx_export::{write_audit_xlsx_report, write_xlsx_report};
 
 #[cfg(test)]
 mod tests {
@@ -201,5 +203,97 @@ mod tests {
         assert!(lossy.contains("xl/worksheets/sheet3.xml"));
         assert!(lossy.contains("xl/tables/table1.xml"));
         assert!(lossy.contains("xl/styles.xml"));
+    }
+
+    #[test]
+    fn test_audit_issues_export_and_media_enriched_exports() {
+        use mediastat_core::{
+            ColorSpace, IssueKind, MediaCodec, MediaKind, MediaMeta, MediaOrientation, ScanIssue,
+        };
+        use std::path::PathBuf;
+
+        let dir = tempdir().unwrap();
+        let mut tree = ScanTree::new();
+        let root = tree.add_root_target(Path::new(r"P:\Media"));
+        let vid = tree.add_child_with_attrs(
+            root,
+            "drone_4k.mp4",
+            NodeFlags::empty(),
+            WinAttrs::ARCHIVE,
+            450_000_000,
+            450_000_000,
+            1_700_000_000,
+        );
+        tree.media_meta.insert(
+            vid,
+            MediaMeta {
+                kind: MediaKind::Video,
+                width: 3840,
+                height: 2160,
+                duration_ms: 90_000,
+                fps_x100: 6000,
+                bitrate_kbps: 40_000,
+                codec: MediaCodec::Hevc,
+                bits_per_channel: 10,
+                color_space: ColorSpace::Yuv,
+                orientation: MediaOrientation::Landscape,
+            },
+        );
+        tree.issues.push(ScanIssue {
+            kind: IssueKind::AccessDenied,
+            path: PathBuf::from(r"P:\Media\Private"),
+            detail: "Access denied".into(),
+        });
+        tree.issues.push(ScanIssue {
+            kind: IssueKind::LongPath,
+            path: PathBuf::from(format!(r"P:\Media\{}", "a".repeat(270))),
+            detail: "Path > 260 chars".into(),
+        });
+        tree.recompute_aggregates();
+
+        // 1. Export audit issues in all 4 formats
+        let xlsx_audit = dir.path().join("audit_issues.xlsx");
+        assert_eq!(
+            export_audit_issues(&tree, &tree.issues, AuditExportFormat::Xlsx, &xlsx_audit).unwrap(),
+            2
+        );
+        let bytes = std::fs::read(&xlsx_audit).unwrap();
+        assert_eq!(&bytes[0..4], b"PK\x03\x04");
+        let lossy = String::from_utf8_lossy(&bytes);
+        assert!(lossy.contains("xl/worksheets/sheet1.xml"));
+        assert!(lossy.contains("xl/worksheets/sheet2.xml"));
+
+        let csv_audit = dir.path().join("audit_issues.csv");
+        assert_eq!(
+            export_audit_issues(&tree, &tree.issues, AuditExportFormat::Csv, &csv_audit).unwrap(),
+            2
+        );
+        let csv_txt = std::fs::read_to_string(&csv_audit).unwrap();
+        assert!(csv_txt.contains("issue_type,detail,path_length,path"));
+        assert!(csv_txt.contains(r"P:\Media\Private"));
+
+        let json_audit = dir.path().join("audit_issues.json");
+        assert_eq!(
+            export_audit_issues(&tree, &tree.issues, AuditExportFormat::Json, &json_audit).unwrap(),
+            2
+        );
+        let jsonl_audit = dir.path().join("audit_issues.jsonl");
+        assert_eq!(
+            export_audit_issues(&tree, &tree.issues, AuditExportFormat::Jsonl, &jsonl_audit)
+                .unwrap(),
+            2
+        );
+
+        // 2. Media-enriched Search exports (.xlsx + .csv)
+        let media_csv = dir.path().join("media_files.csv");
+        export_nodes(&tree, &[vid], ExportFormat::Csv, &media_csv).unwrap();
+        let mcsv = std::fs::read_to_string(&media_csv).unwrap();
+        assert!(mcsv.contains("media_resolution,media_codec_color,media_duration"));
+        assert!(mcsv.contains("3840×2160"));
+        assert!(mcsv.contains("HEVC 10b"));
+
+        let media_xlsx = dir.path().join("media_files.xlsx");
+        export_nodes(&tree, &[vid], ExportFormat::Xlsx, &media_xlsx).unwrap();
+        assert_eq!(&std::fs::read(&media_xlsx).unwrap()[0..4], b"PK\x03\x04");
     }
 }

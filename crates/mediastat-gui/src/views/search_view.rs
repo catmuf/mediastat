@@ -8,9 +8,10 @@ use ahash::AHashSet;
 use egui::{Color32, RichText, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{
-    format_bytes, format_count, format_timestamp_opts, is_light_rgb, t, AppSettings,
-    DateFilterField, ExtensionInfo, FileCategory, NodeFlags, NodeId, ScanTree, SizeMetric,
-    WinAttrs,
+    format_bitrate_kbps, format_bytes, format_count, format_duration_ms, format_fps_x100,
+    format_timestamp_opts, is_known_image_ext, is_known_video_ext, is_light_rgb, t, AppSettings,
+    DateFilterField, ExtensionInfo, FileCategory, MediaCodec, MediaKind, MediaOrientation,
+    NodeFlags, NodeId, ScanTree, SizeMetric, WinAttrs,
 };
 use regex::RegexBuilder;
 
@@ -56,6 +57,16 @@ impl SizeUnit {
     }
 }
 
+/// Live progress snapshot passed from `MediaStatApp` into the Search toolbar.
+#[derive(Debug, Clone, Default)]
+pub struct MediaProbeUiStatus {
+    pub active: bool,
+    pub done: u64,
+    pub total: u64,
+    pub files_per_sec: f64,
+    pub eta_secs: f64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchSortColumn {
     Name,
@@ -64,6 +75,12 @@ pub enum SearchSortColumn {
     AllocatedSize,
     PctTotal,
     Flags,
+    MediaResolution,
+    MediaCodec,
+    MediaDuration,
+    MediaFps,
+    MediaBitrate,
+    MediaMpOrientation,
     Created,
     Modified,
     Owner,
@@ -117,6 +134,16 @@ pub struct SearchViewState {
     pub only_system: bool,
     pub only_readonly: bool,
     pub only_long_path: bool,
+
+    // On-demand Media Analyzer columns & dynamic hybrid filters
+    pub show_media_columns: Option<bool>,
+    pub media_res_filter: String,
+    pub media_codec_filter: Option<MediaCodec>,
+    pub media_orient_filter: Option<MediaOrientation>,
+    pub media_min_dur_secs: u32,
+    pub media_min_fps: f64,
+    pub media_min_bitrate_mbps: f64,
+    pub media_min_mp: f64,
 
     // Results & exact aggregates
     pub results: Vec<NodeId>,
@@ -177,6 +204,14 @@ impl Default for SearchViewState {
             only_system: false,
             only_readonly: false,
             only_long_path: false,
+            show_media_columns: None,
+            media_res_filter: String::new(),
+            media_codec_filter: None,
+            media_orient_filter: None,
+            media_min_dur_secs: 0,
+            media_min_fps: 0.0,
+            media_min_bitrate_mbps: 0.0,
+            media_min_mp: 0.0,
             results: Vec::new(),
             has_executed_search: false,
             matched_extensions: Vec::new(),
@@ -699,6 +734,55 @@ impl SearchViewState {
                 }
             }
 
+            // On-demand Media Metadata Filters (active only when user selects a media filter)
+            let has_media_filter = !self.media_res_filter.is_empty()
+                || self.media_codec_filter.is_some()
+                || self.media_orient_filter.is_some()
+                || self.media_min_dur_secs > 0
+                || self.media_min_fps > 0.0
+                || self.media_min_bitrate_mbps > 0.0
+                || self.media_min_mp > 0.0;
+            if has_media_filter {
+                let Some(m) = tree.media_meta.get(&nid) else {
+                    continue;
+                };
+                if !self.media_res_filter.is_empty() {
+                    let tier_match = m.resolution_tier() == self.media_res_filter;
+                    let exact_match = m.resolution_string() == self.media_res_filter;
+                    if !tier_match && !exact_match {
+                        continue;
+                    }
+                }
+                if let Some(c) = self.media_codec_filter {
+                    if m.codec != c {
+                        continue;
+                    }
+                }
+                if let Some(o) = self.media_orient_filter {
+                    if m.effective_orientation() != o {
+                        continue;
+                    }
+                }
+                if self.media_min_dur_secs > 0
+                    && (m.duration_ms / 1000) < self.media_min_dur_secs
+                {
+                    continue;
+                }
+                if self.media_min_fps > 0.0
+                    && (m.fps_x100 as f64 / 100.0) < self.media_min_fps
+                {
+                    continue;
+                }
+                if self.media_min_bitrate_mbps > 0.0
+                    && (m.bitrate_kbps as f64 / 1000.0) < self.media_min_bitrate_mbps
+                {
+                    continue;
+                }
+                if self.media_min_mp > 0.0 && m.megapixels() < self.media_min_mp {
+                    continue;
+                }
+            }
+
             // Before `inc_exts`: record candidate extension stats so the extension picker
             // matches all active filters (age, size, category, owner, flags, query, exclude)
             // and retains sibling extensions while multi-selecting in `include_exts_input`.
@@ -786,6 +870,44 @@ impl SearchViewState {
                 }
                 SearchSortColumn::Flags => search_node_flags_rank(tree, a)
                     .cmp(&search_node_flags_rank(tree, b)),
+                SearchSortColumn::MediaResolution => {
+                    let pa = tree.media_meta.get(&a).map(|m| m.pixels()).unwrap_or(0);
+                    let pb = tree.media_meta.get(&b).map(|m| m.pixels()).unwrap_or(0);
+                    pa.cmp(&pb)
+                }
+                SearchSortColumn::MediaCodec => {
+                    let ca = tree
+                        .media_meta
+                        .get(&a)
+                        .map(|m| m.codec.label())
+                        .unwrap_or("");
+                    let cb = tree
+                        .media_meta
+                        .get(&b)
+                        .map(|m| m.codec.label())
+                        .unwrap_or("");
+                    ca.cmp(cb)
+                }
+                SearchSortColumn::MediaDuration => {
+                    let da = tree.media_meta.get(&a).map(|m| m.duration_ms).unwrap_or(0);
+                    let db = tree.media_meta.get(&b).map(|m| m.duration_ms).unwrap_or(0);
+                    da.cmp(&db)
+                }
+                SearchSortColumn::MediaFps => {
+                    let fa = tree.media_meta.get(&a).map(|m| m.fps_x100).unwrap_or(0);
+                    let fb = tree.media_meta.get(&b).map(|m| m.fps_x100).unwrap_or(0);
+                    fa.cmp(&fb)
+                }
+                SearchSortColumn::MediaBitrate => {
+                    let ba = tree.media_meta.get(&a).map(|m| m.bitrate_kbps).unwrap_or(0);
+                    let bb = tree.media_meta.get(&b).map(|m| m.bitrate_kbps).unwrap_or(0);
+                    ba.cmp(&bb)
+                }
+                SearchSortColumn::MediaMpOrientation => {
+                    let pa = tree.media_meta.get(&a).map(|m| m.pixels()).unwrap_or(0);
+                    let pb = tree.media_meta.get(&b).map(|m| m.pixels()).unwrap_or(0);
+                    pa.cmp(&pb)
+                }
                 SearchSortColumn::Created => tree.effective_ctime(a).cmp(&tree.effective_ctime(b)),
                 SearchSortColumn::Modified => tree.effective_mtime(a).cmp(&tree.effective_mtime(b)),
                 SearchSortColumn::Owner => tree.owner(a).cmp(tree.owner(b)),
@@ -810,6 +932,7 @@ impl SearchViewState {
         selection: &mut SelectionState,
         settings: &mut AppSettings,
         read_only_locked: bool,
+        media_status: &MediaProbeUiStatus,
     ) -> Option<NodeAction> {
         let mut action: Option<NodeAction> = None;
         let mut trigger_search = false;
@@ -1352,6 +1475,184 @@ impl SearchViewState {
                         ui.checkbox(&mut self.only_readonly, t("Solo Lect.", "Read-Only"));
                         ui.checkbox(&mut self.only_long_path, ">260");
                     });
+
+                    // Row E: Dynamic Hybrid Media Metadata Filters (shown once any file is analyzed)
+                    if !tree.media_meta.is_empty() {
+                        let mut discovered_res: Vec<(String, u64)> = Vec::new();
+                        let mut seen_res = AHashSet::new();
+                        let mut discovered_codecs: Vec<MediaCodec> = Vec::new();
+                        let mut seen_codecs = AHashSet::new();
+                        let mut any_video_meta = false;
+
+                        for m in tree.media_meta.values() {
+                            if m.kind == MediaKind::Video {
+                                any_video_meta = true;
+                            }
+                            if m.width > 0 && m.height > 0 {
+                                let rs = m.resolution_string();
+                                if seen_res.insert(rs.clone()) {
+                                    discovered_res.push((rs, m.pixels()));
+                                }
+                            }
+                            if m.codec != MediaCodec::Unknown && seen_codecs.insert(m.codec) {
+                                discovered_codecs.push(m.codec);
+                            }
+                        }
+                        discovered_res.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        discovered_res.truncate(60);
+                        discovered_codecs.sort_unstable_by_key(|c| c.label());
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(t("🎬 Filtros Media:", "🎬 Media Filters:")).small().strong().color(pal.info));
+
+                            let prev_res = self.media_res_filter.clone();
+                            egui::ComboBox::from_id_salt("search_media_res")
+                                .width(110.0)
+                                .selected_text(if self.media_res_filter.is_empty() {
+                                    t("Resolución: Todas", "Res: All")
+                                } else {
+                                    self.media_res_filter.as_str()
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.media_res_filter,
+                                        String::new(),
+                                        t("Todas", "All"),
+                                    );
+                                    for tier in ["8K", "4K", "1440p", "1080p", "720p", "<720p"] {
+                                        ui.selectable_value(
+                                            &mut self.media_res_filter,
+                                            tier.to_string(),
+                                            format!("★ {tier}"),
+                                        );
+                                    }
+                                    if !discovered_res.is_empty() {
+                                        ui.separator();
+                                        for (rs, _) in &discovered_res {
+                                            ui.selectable_value(
+                                                &mut self.media_res_filter,
+                                                rs.clone(),
+                                                rs.as_str(),
+                                            );
+                                        }
+                                    }
+                                });
+                            if self.media_res_filter != prev_res {
+                                trigger_search = true;
+                            }
+
+                            let prev_codec = self.media_codec_filter;
+                            egui::ComboBox::from_id_salt("search_media_codec")
+                                .width(92.0)
+                                .selected_text(
+                                    self.media_codec_filter
+                                        .map(|c| c.label())
+                                        .unwrap_or_else(|| t("Códec: Todos", "Codec: All")),
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.media_codec_filter,
+                                        None,
+                                        t("Todos", "All"),
+                                    );
+                                    for c in &discovered_codecs {
+                                        ui.selectable_value(
+                                            &mut self.media_codec_filter,
+                                            Some(*c),
+                                            c.label(),
+                                        );
+                                    }
+                                });
+                            if self.media_codec_filter != prev_codec {
+                                trigger_search = true;
+                            }
+
+                            let prev_orient = self.media_orient_filter;
+                            egui::ComboBox::from_id_salt("search_media_orient")
+                                .width(92.0)
+                                .selected_text(
+                                    self.media_orient_filter
+                                        .map(|o| o.label())
+                                        .unwrap_or_else(|| t("Orient.: Todas", "Orient: All")),
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.media_orient_filter,
+                                        None,
+                                        t("Todas", "All"),
+                                    );
+                                    for o in [
+                                        MediaOrientation::Landscape,
+                                        MediaOrientation::Portrait,
+                                        MediaOrientation::Square,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.media_orient_filter,
+                                            Some(o),
+                                            format!("{} {}", o.icon(), o.label()),
+                                        );
+                                    }
+                                });
+                            if self.media_orient_filter != prev_orient {
+                                trigger_search = true;
+                            }
+
+                            if any_video_meta {
+                                ui.label(RichText::new(t("Dur ≥", "Dur ≥")).small());
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.media_min_dur_secs)
+                                            .range(0..=86_400)
+                                            .speed(5)
+                                            .suffix(" s"),
+                                    )
+                                    .lost_focus()
+                                    && enter_pressed
+                                {
+                                    trigger_search = true;
+                                }
+                                ui.label(RichText::new("FPS ≥").small());
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.media_min_fps)
+                                            .range(0.0..=240.0)
+                                            .speed(1.0)
+                                            .fixed_decimals(0),
+                                    )
+                                    .lost_focus()
+                                    && enter_pressed
+                                {
+                                    trigger_search = true;
+                                }
+                                ui.label(RichText::new("Mbps ≥").small());
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.media_min_bitrate_mbps)
+                                            .range(0.0..=1000.0)
+                                            .speed(0.5)
+                                            .fixed_decimals(1),
+                                    )
+                                    .lost_focus()
+                                    && enter_pressed
+                                {
+                                    trigger_search = true;
+                                }
+                            }
+                            ui.label(RichText::new("MP ≥").small());
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.media_min_mp)
+                                        .range(0.0..=500.0)
+                                        .speed(0.5)
+                                        .fixed_decimals(1),
+                                )
+                                .lost_focus()
+                                && enter_pressed
+                            {
+                                trigger_search = true;
+                            }
+                        });
+                    }
                 });
         }
 
@@ -1416,8 +1717,152 @@ impl SearchViewState {
             {
                 action = Some(NodeAction::ExportNodes(self.results.clone()));
             }
+
+            // On-Demand Multi-Threaded Media Analyzer button + live progress + thread count
+            let mut pending_media_nodes: Vec<NodeId> = Vec::new();
+            let mut analyzed_in_results = 0usize;
+            for &nid in &self.results {
+                if !tree.is_dir(nid) {
+                    let ext = tree.ext(nid);
+                    if is_known_video_ext(ext) || is_known_image_ext(ext) {
+                        if tree.media_meta.contains_key(&nid) {
+                            analyzed_in_results += 1;
+                        } else {
+                            pending_media_nodes.push(nid);
+                        }
+                    }
+                }
+            }
+
+            ui.separator();
+            if media_status.active {
+                ui.spinner();
+                let frac = if media_status.total > 0 {
+                    (media_status.done as f32 / media_status.total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let eta_txt = if media_status.eta_secs >= 60.0 {
+                    format!(
+                        "~{}m {}s",
+                        (media_status.eta_secs / 60.0) as u64,
+                        (media_status.eta_secs % 60.0) as u64
+                    )
+                } else if media_status.eta_secs > 0.5 {
+                    format!("~{:.0}s", media_status.eta_secs)
+                } else {
+                    String::new()
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {} / {} ({:.0}/s{})",
+                        t("Analizando media", "Analyzing media"),
+                        format_count(media_status.done),
+                        format_count(media_status.total),
+                        media_status.files_per_sec,
+                        if eta_txt.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {eta_txt}")
+                        },
+                    ))
+                    .small()
+                    .strong()
+                    .color(pal.warning),
+                );
+                ui.add(egui::ProgressBar::new(frac).desired_width(88.0));
+                if ui.button(t("✕ Cancelar", "✕ Cancel")).clicked() {
+                    action = Some(NodeAction::CancelMediaAnalysis);
+                }
+            } else {
+                ui.label(RichText::new("🧵").small())
+                    .on_hover_text(t(
+                        "Hilos paralelos del Analizador Media (por defecto 16)",
+                        "Parallel worker threads for Media Analyzer (default 16)",
+                    ));
+                ui.add(
+                    egui::DragValue::new(&mut settings.media_probe_threads)
+                        .range(1..=64)
+                        .speed(0.2),
+                )
+                .on_hover_text(t(
+                    "Hilos paralelos para extraer metadatos y códecs (independiente del escaneo de disco)",
+                    "Parallel worker threads for metadata & codec probing (independent of disk scanning)",
+                ));
+
+                let btn_lbl = if pending_media_nodes.is_empty() {
+                    if analyzed_in_results > 0 {
+                        format!(
+                            "✓ {} ({})",
+                            t("Media analizada", "Media analyzed"),
+                            format_count(analyzed_in_results as u64)
+                        )
+                    } else {
+                        t("⚡ Analizar media", "⚡ Analyze media").to_string()
+                    }
+                } else {
+                    format!(
+                        "⚡ {} ({})",
+                        t("Analizar media", "Analyze media"),
+                        format_count(pending_media_nodes.len() as u64)
+                    )
+                };
+                if ui
+                    .add_enabled(
+                        !pending_media_nodes.is_empty(),
+                        egui::Button::new(btn_lbl),
+                    )
+                    .on_hover_text(t(
+                        "Extraer resolución, códec, duración, FPS, bitrate y color de vídeos e imágenes en los resultados actuales (Rust puro multihilo; omite archivos Cloud Offline)",
+                        "Extract resolution, codec, duration, FPS, bitrate, and color for videos & images in current results (multi-threaded pure Rust; skips Cloud Offline files)",
+                    ))
+                    .clicked()
+                {
+                    action = Some(NodeAction::AnalyzeMedia(pending_media_nodes));
+                }
+
+                if !tree.media_meta.is_empty() {
+                    let active_cols = self
+                        .show_media_columns
+                        .unwrap_or(analyzed_in_results > 0);
+                    if ui
+                        .selectable_label(
+                            active_cols,
+                            RichText::new(t("🎬 Columnas", "🎬 Columns")).small(),
+                        )
+                        .on_hover_text(t(
+                            "Mostrar / ocultar columnas de metadatos media (oculta Duración/FPS/Bitrate automáticamente si solo hay imágenes)",
+                            "Show / hide media metadata columns (auto-hides Duration/FPS/Bitrate when only images are present)",
+                        ))
+                        .clicked()
+                    {
+                        self.show_media_columns = Some(!active_cols);
+                    }
+                }
+            }
         });
         ui.separator();
+
+        // Determine smart column visibility:
+        // - Show media columns automatically when any result has MediaMeta (or toggled by user).
+        // - Auto-hide the 3 video-only columns (Duration, FPS, Bitrate) when results contain NO videos!
+        let has_any_media_in_results = !tree.media_meta.is_empty()
+            && self
+                .results
+                .iter()
+                .any(|nid| tree.media_meta.contains_key(nid));
+        let show_media_cols = self.show_media_columns.unwrap_or(has_any_media_in_results);
+        let has_any_video_in_results = show_media_cols
+            && self.results.iter().any(|&nid| {
+                !tree.is_dir(nid)
+                    && (is_known_video_ext(tree.ext(nid))
+                        || tree
+                            .media_meta
+                            .get(&nid)
+                            .map(|m| m.kind == MediaKind::Video)
+                            .unwrap_or(false))
+            });
+        let show_video_only_cols = show_media_cols && has_any_video_in_results;
 
         // 4. 11-Column Sortable Results Table + Horizontal Scroll & Multi-Select Checkbox Column
         let total_rows = self.results.len();
@@ -1442,7 +1887,7 @@ impl SearchViewState {
             .id_salt("search_table_hscroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-        TableBuilder::new(ui)
+        let mut table = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
             .min_scrolled_height(0.0)
@@ -1454,12 +1899,27 @@ impl SearchViewState {
             .column(Column::initial(82.0).at_least(60.0))
             .column(Column::initial(82.0).at_least(60.0))
             .column(Column::initial(58.0).at_least(44.0))
-            .column(Column::initial(120.0).at_least(78.0).clip(true))
+            .column(Column::initial(120.0).at_least(78.0).clip(true));
+        if show_media_cols {
+            table = table
+                .column(Column::initial(96.0).at_least(72.0)) // Resolution
+                .column(Column::initial(112.0).at_least(78.0).clip(true)); // Codec / Color
+            if show_video_only_cols {
+                table = table
+                    .column(Column::initial(72.0).at_least(56.0)) // Duration
+                    .column(Column::initial(54.0).at_least(42.0)) // FPS
+                    .column(Column::initial(82.0).at_least(64.0)); // Bitrate
+            }
+            table = table.column(Column::initial(118.0).at_least(80.0).clip(true)); // MP / Orientation
+        }
+        table = table
             .column(Column::initial(108.0).at_least(84.0)) // Created
             .column(Column::initial(108.0).at_least(84.0)) // Modified
             .column(Column::initial(95.0).at_least(60.0).clip(true))
             .column(Column::initial(52.0).at_least(38.0))
-            .column(Column::remainder().at_least(180.0).clip(true))
+            .column(Column::remainder().at_least(180.0).clip(true));
+
+        table
             .header(26.0, |mut h| {
                 h.col(|ui| {
                     let mut all_chk = all_results_selected;
@@ -1488,6 +1948,24 @@ impl SearchViewState {
                 hdr(&mut h, t("En Disco", "On Disk"), SearchSortColumn::AllocatedSize);
                 hdr(&mut h, "%", SearchSortColumn::PctTotal);
                 hdr(&mut h, t("Etiquetas", "Flags"), SearchSortColumn::Flags);
+                if show_media_cols {
+                    hdr(&mut h, t("Resolución", "Resolution"), SearchSortColumn::MediaResolution);
+                    hdr(&mut h, t("Códec / Color", "Codec / Color"), SearchSortColumn::MediaCodec);
+                    if show_video_only_cols {
+                        hdr(&mut h, t("Duración", "Duration"), SearchSortColumn::MediaDuration);
+                        hdr(&mut h, "FPS", SearchSortColumn::MediaFps);
+                        hdr(&mut h, "Bitrate", SearchSortColumn::MediaBitrate);
+                    }
+                    hdr(
+                        &mut h,
+                        if show_video_only_cols {
+                            t("MP / Orient.", "MP / Orient.")
+                        } else {
+                            t("MP / Aspecto", "MP / Aspect")
+                        },
+                        SearchSortColumn::MediaMpOrientation,
+                    );
+                }
                 hdr(&mut h, t("Creado", "Created"), SearchSortColumn::Created);
                 hdr(&mut h, t("Modificado", "Modified"), SearchSortColumn::Modified);
                 hdr(&mut h, t("Propietario", "Owner"), SearchSortColumn::Owner);
@@ -1615,6 +2093,65 @@ impl SearchViewState {
                             );
                         }
                     });
+
+                    // Optional Media Metadata Columns (auto-hides Duration/FPS/Bitrate when only images)
+                    if show_media_cols {
+                        let m_opt = tree.media_meta.get(&nid);
+                        row.col(|ui| {
+                            if let Some(m) = m_opt {
+                                ui.label(RichText::new(m.resolution_string()).small().monospace());
+                            } else {
+                                ui.label(RichText::new("—").weak());
+                            }
+                        });
+                        row.col(|ui| {
+                            if let Some(m) = m_opt {
+                                ui.label(RichText::new(m.codec_color_summary()).small());
+                            } else {
+                                ui.label(RichText::new("—").weak());
+                            }
+                        });
+                        if show_video_only_cols {
+                            row.col(|ui| {
+                                if let Some(m) = m_opt {
+                                    ui.label(
+                                        RichText::new(format_duration_ms(m.duration_ms))
+                                            .small()
+                                            .monospace(),
+                                    );
+                                } else {
+                                    ui.label(RichText::new("—").weak());
+                                }
+                            });
+                            row.col(|ui| {
+                                if let Some(m) = m_opt {
+                                    ui.label(
+                                        RichText::new(format_fps_x100(m.fps_x100))
+                                            .small()
+                                            .monospace(),
+                                    );
+                                } else {
+                                    ui.label(RichText::new("—").weak());
+                                }
+                            });
+                            row.col(|ui| {
+                                if let Some(m) = m_opt {
+                                    ui.label(
+                                        RichText::new(format_bitrate_kbps(m.bitrate_kbps)).small(),
+                                    );
+                                } else {
+                                    ui.label(RichText::new("—").weak());
+                                }
+                            });
+                        }
+                        row.col(|ui| {
+                            if let Some(m) = m_opt {
+                                ui.label(RichText::new(m.mp_orientation_summary()).small());
+                            } else {
+                                ui.label(RichText::new("—").weak());
+                            }
+                        });
+                    }
 
                     // 6: Created
                     row.col(|ui| {

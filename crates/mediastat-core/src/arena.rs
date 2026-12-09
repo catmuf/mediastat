@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::format::{extension_color, windirstat_rank_color};
 use crate::i18n::{active_language, t_for};
+use crate::media_meta::MediaMeta;
 use crate::settings::SizeMetric;
 
 /// Compact 32-bit node handle supporting up to 4.29 billion nodes in memory/index.
@@ -440,6 +441,9 @@ pub struct ScanTree {
     pub issues: Vec<ScanIssue>,
     /// Inspected NTFS/SMB DACL permission entries.
     pub permissions: Vec<PermissionEntry>,
+    /// On-demand in-memory video/image metadata (never serialized into `.mstat` or external DBs).
+    #[serde(skip)]
+    pub media_meta: AHashMap<NodeId, MediaMeta>,
     /// Scan target roots (children of virtual NodeId::ROOT).
     pub root_targets: Vec<PathBuf>,
     /// Unix timestamp when this scan started.
@@ -487,6 +491,7 @@ impl ScanTree {
             hardlinks: Vec::new(),
             issues: Vec::new(),
             permissions: Vec::new(),
+            media_meta: AHashMap::new(),
             root_targets: Vec::new(),
             scanned_at_unix: chrono::Utc::now().timestamp(),
             engine_used: String::new(),

@@ -304,6 +304,9 @@ fn default_threads_usb() -> usize {
 fn default_threads_hdd() -> usize {
     4
 }
+fn default_media_probe_threads() -> usize {
+    16
+}
 
 /// Per-storage-medium worker thread counts used when global `scan_threads == 0` (Auto).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1109,6 +1112,12 @@ pub struct AppSettings {
     /// Per-storage-medium scanner worker thread profile used when `scan_threads == 0`.
     #[serde(default)]
     pub scan_thread_profile: ScanThreadProfile,
+    /// Worker thread count for the on-demand Media Analyzer (`1..=64`, default `16`).
+    #[serde(default = "default_media_probe_threads")]
+    pub media_probe_threads: usize,
+    /// Optional `ffprobe` fallback for rare video containers not parsed natively in pure Rust (default `false`).
+    #[serde(default)]
+    pub media_probe_ffprobe_fallback: bool,
     #[serde(default = "default_true")]
     pub exclude_junctions: bool,
     #[serde(default = "default_true")]
@@ -1167,6 +1176,8 @@ impl Default for AppSettings {
             process_priority: ProcessPriority::Normal,
             scan_threads: 0,
             scan_thread_profile: ScanThreadProfile::default(),
+            media_probe_threads: default_media_probe_threads(),
+            media_probe_ffprobe_fallback: false,
             exclude_junctions: true,
             exclude_symlinks_dir: true,
             exclude_symlinks_file: true,

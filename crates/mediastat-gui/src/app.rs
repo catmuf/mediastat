@@ -7,19 +7,20 @@ use crossbeam_channel::{bounded, Receiver};
 use egui::{Color32, Pos2, RichText, Stroke, Ui};
 use mediastat_core::{
     age_color_for_palette, category_color_for_palette, extension_color_for_palette, format_bytes,
-    format_count, format_timestamp_opts, free_space_color, is_light_rgb, t, unknown_space_color,
-    AppSettings, CleanupRefreshPolicy, FileCategory, Language, LayoutAxis, LayoutPaneKind,
-    NodeFlags, NodeId, PermissionEntry, ScanConfig, ScanTree, SizeMetric, TreemapLayoutStyle,
-    TreemapPreset, VisualizationKind, VizColorMode, VizColorPalette,
+    format_count, format_timestamp_opts, free_space_color, is_known_image_ext, is_known_video_ext,
+    is_light_rgb, t, unknown_space_color, AppSettings, CleanupRefreshPolicy, FileCategory,
+    Language, LayoutAxis, LayoutPaneKind, MediaMeta, NodeFlags, NodeId, PermissionEntry,
+    ScanConfig, ScanIssue, ScanTree, SizeMetric, TreemapLayoutStyle, TreemapPreset,
+    VisualizationKind, VizColorMode, VizColorPalette, WinAttrs,
 };
 use mediastat_scanner::{
-    enumerate_drives, is_process_elevated, query_recycle_bin, rescan_directory_node,
-    resolve_owners_for_nodes, resolve_to_unc_path, run_scan_pipeline, scan_permissions_for_scope,
-    ScanProgress,
+    enumerate_drives, is_process_elevated, probe_media_nodes_parallel, query_recycle_bin,
+    rescan_directory_node, resolve_owners_for_nodes, resolve_to_unc_path, run_scan_pipeline,
+    scan_permissions_for_scope, MediaProbeProgress, MediaProbeTask, ScanProgress,
 };
 use mediastat_storage::{
-    compute_diff, export_nodes_with_cost, load_csv_snapshot, load_snapshot, save_snapshot,
-    ExportFormat,
+    compute_diff, export_audit_issues, export_nodes_with_cost, load_csv_snapshot, load_snapshot,
+    save_snapshot, AuditExportFormat, ExportFormat,
 };
 
 use crate::flamegraph::show_flame_graph;
@@ -48,7 +49,7 @@ use crate::views::largest_files::LargestFilesState;
 use crate::views::layout_popup::LayoutPopupState;
 use crate::views::options_dialog::{OptionsDialogState, OptionsTab};
 use crate::views::permissions_view::{OwnerResolveScope, PermissionsViewState, PermsAction};
-use crate::views::search_view::SearchViewState;
+use crate::views::search_view::{MediaProbeUiStatus, SearchViewState};
 use crate::views::storage_analytics::show_storage_analytics;
 use crate::views::sysadmin_audit::SysAdminAuditState;
 use crate::views::target_selector::TargetSelectorState;
@@ -122,8 +123,10 @@ pub struct MediaStatApp {
     // Export modal
     export_open: bool,
     export_format: ExportFormat,
+    audit_export_format: AuditExportFormat,
     export_top_5000: bool,
     export_custom_nodes: Option<Vec<NodeId>>,
+    export_audit_issues: Option<Vec<ScanIssue>>,
 
     // Confirmation modal for destructive cleanup
     pending_confirm: Option<PendingConfirm>,
@@ -133,6 +136,12 @@ pub struct MediaStatApp {
     scan_started: Option<Instant>,
     progress: Arc<ScanProgress>,
     bg_rx: Option<Receiver<BgMessage>>,
+
+    // On-demand multi-threaded Media Analyzer state
+    media_probe_active: bool,
+    media_probe_started: Option<Instant>,
+    media_probe_progress: Arc<MediaProbeProgress>,
+    media_probe_rx: Option<Receiver<Vec<(NodeId, MediaMeta)>>>,
 
     // Toast notification
     toast: Option<(String, bool, Instant)>,
@@ -199,13 +208,19 @@ impl MediaStatApp {
             about_open: false,
             export_open: false,
             export_format: ExportFormat::Xlsx,
+            audit_export_format: AuditExportFormat::Xlsx,
             export_top_5000: true,
             export_custom_nodes: None,
+            export_audit_issues: None,
             pending_confirm: None,
             scanning: false,
             scan_started: None,
             progress: Arc::new(ScanProgress::new()),
             bg_rx: None,
+            media_probe_active: false,
+            media_probe_started: None,
+            media_probe_progress: Arc::new(MediaProbeProgress::new()),
+            media_probe_rx: None,
             toast: None,
         }
     }
@@ -234,7 +249,69 @@ impl MediaStatApp {
         self.search_view.refresh_search(&self.tree, &mut self.settings);
     }
 
+    fn cancel_media_probe(&mut self) {
+        if self.media_probe_active {
+            self.media_probe_progress.request_cancel();
+            self.media_probe_active = false;
+            self.media_probe_rx = None;
+            self.media_probe_started = None;
+        }
+    }
+
+    fn start_media_probe(&mut self, nodes: Vec<NodeId>, ctx: egui::Context) {
+        if self.media_probe_active || nodes.is_empty() {
+            return;
+        }
+        let mut tasks = Vec::with_capacity(nodes.len());
+        for nid in nodes {
+            if nid.is_none()
+                || nid == NodeId::ROOT
+                || nid.index() >= self.tree.len()
+                || self.tree.is_dir(nid)
+                || self.tree.is_deleted(nid)
+                || self.tree.media_meta.contains_key(&nid)
+            {
+                continue;
+            }
+            let ext = self.tree.ext(nid);
+            let is_video = is_known_video_ext(ext);
+            if !is_video && !is_known_image_ext(ext) {
+                continue;
+            }
+            let idx = nid.index();
+            tasks.push(MediaProbeTask {
+                node_id: nid,
+                parent_id: self.tree.parents[idx],
+                path: self.tree.resolve_path(nid),
+                ext: ext.to_string(),
+                file_size: self.tree.logical_sizes[idx],
+                is_video,
+                is_cloud_offline: self.tree.win_attrs[idx].contains(WinAttrs::OFFLINE_CLOUD),
+            });
+        }
+        if tasks.is_empty() {
+            return;
+        }
+
+        let threads = self.settings.media_probe_threads.clamp(1, 64);
+        let allow_ffprobe = self.settings.media_probe_ffprobe_fallback;
+        let progress = Arc::new(MediaProbeProgress::new());
+        let prog_clone = Arc::clone(&progress);
+        let (tx, rx) = crossbeam_channel::unbounded::<Vec<(NodeId, MediaMeta)>>();
+
+        self.media_probe_progress = progress;
+        self.media_probe_rx = Some(rx);
+        self.media_probe_active = true;
+        self.media_probe_started = Some(Instant::now());
+
+        std::thread::spawn(move || {
+            probe_media_nodes_parallel(tasks, threads, allow_ffprobe, prog_clone, tx);
+            ctx.request_repaint();
+        });
+    }
+
     fn install_new_tree(&mut self, tree: ScanTree) {
+        self.cancel_media_probe();
         self.tree = tree;
         self.tree_gen = self.tree_gen.wrapping_add(1);
         self.selection.clear();
@@ -857,8 +934,19 @@ impl MediaStatApp {
                 self.start_rescan_subtree(nid, ctx.clone());
             }
             NodeAction::ExportNodes(nodes) => {
+                self.export_audit_issues = None;
                 self.export_custom_nodes = Some(nodes);
                 self.export_open = true;
+            }
+            NodeAction::AnalyzeMedia(nodes) => {
+                self.start_media_probe(nodes, ctx.clone());
+            }
+            NodeAction::CancelMediaAnalysis => {
+                self.cancel_media_probe();
+                self.set_toast(
+                    t("Análisis media cancelado", "Media analysis cancelled"),
+                    false,
+                );
             }
             NodeAction::ExcludeNodes(nodes) => {
                 let mut added = 0usize;
@@ -1167,6 +1255,62 @@ impl MediaStatApp {
                     self.permissions_view.running_task = false;
                     self.set_toast(text, is_err);
                 }
+            }
+        }
+
+        // Drain incremental batches from the on-demand multi-threaded Media Analyzer
+        if let Some(rx) = &self.media_probe_rx {
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(batch) => {
+                        for (nid, meta) in batch {
+                            if nid.index() < self.tree.len() {
+                                self.tree.media_meta.insert(nid, meta);
+                            }
+                        }
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                self.media_probe_active = false;
+                self.media_probe_rx = None;
+                let elapsed = self
+                    .media_probe_started
+                    .take()
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                let analyzed = self.media_probe_progress.analyzed.load(Ordering::Relaxed);
+                let skipped_cloud = self
+                    .media_probe_progress
+                    .skipped_cloud
+                    .load(Ordering::Relaxed);
+                let rate = if elapsed > 0.01 {
+                    analyzed as f64 / elapsed
+                } else {
+                    analyzed as f64
+                };
+                let cloud_note = if skipped_cloud > 0 {
+                    format!(" · {} Cloud", format_count(skipped_cloud))
+                } else {
+                    String::new()
+                };
+                self.set_toast(
+                    format!(
+                        "⚡ {}: {} {} ({:.2}s · {:.0}/s{cloud_note})",
+                        t("Media analizada", "Media analyzed"),
+                        format_count(analyzed),
+                        t("ficheros", "files"),
+                        elapsed,
+                        rate,
+                    ),
+                    false,
+                );
             }
         }
     }
@@ -3779,12 +3923,40 @@ impl MediaStatApp {
             }
             MainTab::Search => {
                 let prev_search_gen = self.search_view.search_generation;
+                let media_status = if self.media_probe_active {
+                    let done = self.media_probe_progress.done.load(Ordering::Relaxed);
+                    let total = self.media_probe_progress.total.load(Ordering::Relaxed);
+                    let elapsed = self
+                        .media_probe_started
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    let fps = if elapsed > 0.05 {
+                        done as f64 / elapsed
+                    } else {
+                        0.0
+                    };
+                    let eta_secs = if fps > 0.1 && total > done {
+                        (total - done) as f64 / fps
+                    } else {
+                        0.0
+                    };
+                    MediaProbeUiStatus {
+                        active: true,
+                        done,
+                        total,
+                        files_per_sec: fps,
+                        eta_secs,
+                    }
+                } else {
+                    MediaProbeUiStatus::default()
+                };
                 pending_node_action = self.search_view.show(
                     ui,
                     &self.tree,
                     &mut self.selection,
                     &mut self.settings,
                     self.read_only_locked,
+                    &media_status,
                 );
                 if self.search_view.search_generation != prev_search_gen {
                     self.right_panel.active_tab = RightTab::Extensions;
@@ -3822,7 +3994,11 @@ impl MediaStatApp {
                 show_storage_analytics(ui, &self.tree, &mut self.settings);
             }
             MainTab::SysAdminAudit => {
-                self.audit_view.show(ui, &self.tree);
+                if let Some(issues) = self.audit_view.show(ui, &self.tree) {
+                    self.export_custom_nodes = None;
+                    self.export_audit_issues = Some(issues);
+                    self.export_open = true;
+                }
             }
         }
 
@@ -3860,10 +4036,17 @@ impl MediaStatApp {
             ctx,
             NativeWindowConfig {
                 id: "export_modal_window",
-                title: t(
-                    "MediaStat — Exportar Resultados (Excel .xlsx, CSV, JSON, HTML o Scripts)",
-                    "MediaStat — Export Results (Excel .xlsx, CSV, JSON, HTML or Scripts)",
-                ),
+                title: if self.export_audit_issues.is_some() {
+                    t(
+                        "MediaStat — Exportar Incidencias de Auditoría (.xlsx, CSV, JSON)",
+                        "MediaStat — Export Audit Issues (.xlsx, CSV, JSON)",
+                    )
+                } else {
+                    t(
+                        "MediaStat — Exportar Resultados (Excel .xlsx, CSV, JSON, HTML o Scripts)",
+                        "MediaStat — Export Results (Excel .xlsx, CSV, JSON, HTML or Scripts)",
+                    )
+                },
                 default_size: [490.0, 425.0],
                 min_size: [400.0, 350.0],
                 resizable: true,
@@ -3873,53 +4056,82 @@ impl MediaStatApp {
             |_vp_ctx, ui, close_now| {
                 ui.label(t("Formato de salida:", "Output format:"));
                 ui.add_space(4.0);
-                for fmt in [
-                    ExportFormat::Xlsx,
-                    ExportFormat::ExecutiveHtml,
-                    ExportFormat::Csv,
-                    ExportFormat::Json,
-                    ExportFormat::Jsonl,
-                    ExportFormat::PermissionsCsv,
-                    ExportFormat::DuplicatesCsv,
-                    ExportFormat::PowerShellQuarantine,
-                ] {
-                    ui.radio_value(&mut self.export_format, fmt, fmt.label());
-                }
-                if self.export_format == ExportFormat::Xlsx {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(t(
-                            "Genera 3 hojas (Archivos, Extensiones y Resumen) con Tablas Excel, AutoFiltro, fechas nativas y tamaños numéricos con formato TB/GB/MB/KB/B ordenables y sumables.",
-                            "Generates 3 sheets (Files, Extensions, Summary) with Excel Tables, AutoFilter, native dates, and sortable/summable numeric TB/GB/MB/KB/B sizes.",
-                        ))
-                        .small()
-                        .weak(),
-                    );
-                }
-                ui.add_space(6.0);
-                if self.export_custom_nodes.is_none() {
-                    ui.checkbox(
-                        &mut self.export_top_5000,
-                        t(
-                            "Limitar a los Top 5.000 archivos más grandes (desmarca para exportar todos)",
-                            "Limit to Top 5,000 largest files (uncheck to export all files)",
-                        ),
-                    );
-                } else {
+                if let Some(issues) = &self.export_audit_issues {
+                    for fmt in AuditExportFormat::ALL {
+                        ui.radio_value(&mut self.audit_export_format, fmt, fmt.label());
+                    }
+                    if self.audit_export_format == AuditExportFormat::Xlsx {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t(
+                                "Genera 2 hojas (Incidencias y Resumen) con Tabla Excel filtrable, longitud de ruta y resumen de compresión NTFS.",
+                                "Generates 2 sheets (Audit Issues and Summary) with filterable Excel Table, path lengths, and NTFS compression summary.",
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                    ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!(
                             "{} {} {}",
                             t("Exportando", "Exporting"),
-                            self.export_custom_nodes.as_ref().map(|v| v.len()).unwrap_or(0),
-                            t(
-                                "elementos seleccionados / filtrados",
-                                "selected / filtered items"
-                            )
+                            format_count(issues.len() as u64),
+                            t("incidencias de auditoría", "audit issues"),
                         ))
                         .small()
                         .strong()
                         .color(UiPalette::of(ui).info),
                     );
+                } else {
+                    for fmt in [
+                        ExportFormat::Xlsx,
+                        ExportFormat::ExecutiveHtml,
+                        ExportFormat::Csv,
+                        ExportFormat::Json,
+                        ExportFormat::Jsonl,
+                        ExportFormat::PermissionsCsv,
+                        ExportFormat::DuplicatesCsv,
+                        ExportFormat::PowerShellQuarantine,
+                    ] {
+                        ui.radio_value(&mut self.export_format, fmt, fmt.label());
+                    }
+                    if self.export_format == ExportFormat::Xlsx {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t(
+                                "Genera 3 hojas (Archivos, Extensiones y Resumen) con Tablas Excel, AutoFiltro, fechas nativas y tamaños numéricos con formato TB/GB/MB/KB/B ordenables y sumables.",
+                                "Generates 3 sheets (Files, Extensions, Summary) with Excel Tables, AutoFilter, native dates, and sortable/summable numeric TB/GB/MB/KB/B sizes.",
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    if self.export_custom_nodes.is_none() {
+                        ui.checkbox(
+                            &mut self.export_top_5000,
+                            t(
+                                "Limitar a los Top 5.000 archivos más grandes (desmarca para exportar todos)",
+                                "Limit to Top 5,000 largest files (uncheck to export all files)",
+                            ),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} {}",
+                                t("Exportando", "Exporting"),
+                                self.export_custom_nodes.as_ref().map(|v| v.len()).unwrap_or(0),
+                                t(
+                                    "elementos seleccionados / filtrados",
+                                    "selected / filtered items"
+                                )
+                            ))
+                            .small()
+                            .strong()
+                            .color(UiPalette::of(ui).info),
+                        );
+                    }
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -3953,56 +4165,92 @@ impl MediaStatApp {
 
         // Run native OS save dialog safely outside the child viewport callback
         if trigger_export {
-            let nodes = if let Some(custom) = &self.export_custom_nodes {
-                custom.clone()
-            } else if self.export_top_5000 {
-                self.tree.largest_files(5_000, self.settings.size_metric)
-            } else {
-                self.tree.all_files_sorted(self.settings.size_metric)
-            };
-            let ext = self.export_format.extension();
-            if let Some(out) = rfd::FileDialog::new()
-                .set_file_name(format!(
-                    "{}.{ext}",
-                    t("mediastat_auditoria", "mediastat_audit")
-                ))
-                .add_filter(t("Exportación MediaStat", "MediaStat Export"), &[ext])
-                .save_file()
-            {
-                match export_nodes_with_cost(
-                    &self.tree,
-                    &nodes,
-                    self.export_format,
-                    &self.settings.storage_tiers,
-                    self.settings.default_cost_per_tib_monthly,
-                    &self.settings.currency_symbol,
-                    &out,
-                ) {
-                    Ok(n) => {
-                        self.set_toast(
-                            format!(
-                                "{} ({} {}) {} {}",
-                                t("Exportado", "Exported"),
-                                format_count(n as u64),
-                                t("registros", "records"),
-                                t("en", "to"),
-                                out.display()
-                            ),
-                            false,
-                        );
-                        if self.export_format == ExportFormat::ExecutiveHtml {
-                            open_with_default_app(&out);
+            if let Some(issues) = &self.export_audit_issues {
+                let ext = self.audit_export_format.extension();
+                if let Some(out) = rfd::FileDialog::new()
+                    .set_file_name(format!(
+                        "{}.{ext}",
+                        t("mediastat_incidencias_auditoria", "mediastat_audit_issues")
+                    ))
+                    .add_filter(t("Exportación MediaStat", "MediaStat Export"), &[ext])
+                    .save_file()
+                {
+                    match export_audit_issues(&self.tree, issues, self.audit_export_format, &out) {
+                        Ok(n) => {
+                            self.set_toast(
+                                format!(
+                                    "{} ({} {}) {} {}",
+                                    t("Exportado", "Exported"),
+                                    format_count(n as u64),
+                                    t("incidencias", "issues"),
+                                    t("en", "to"),
+                                    out.display()
+                                ),
+                                false,
+                            );
+                            keep = false;
                         }
-                        keep = false;
+                        Err(e) => self.set_toast(
+                            format!("{}: {e}", t("Error exportando", "Export error")),
+                            true,
+                        ),
                     }
-                    Err(e) => self.set_toast(
-                        format!("{}: {e}", t("Error exportando", "Export error")),
-                        true,
-                    ),
+                }
+            } else {
+                let nodes = if let Some(custom) = &self.export_custom_nodes {
+                    custom.clone()
+                } else if self.export_top_5000 {
+                    self.tree.largest_files(5_000, self.settings.size_metric)
+                } else {
+                    self.tree.all_files_sorted(self.settings.size_metric)
+                };
+                let ext = self.export_format.extension();
+                if let Some(out) = rfd::FileDialog::new()
+                    .set_file_name(format!(
+                        "{}.{ext}",
+                        t("mediastat_auditoria", "mediastat_audit")
+                    ))
+                    .add_filter(t("Exportación MediaStat", "MediaStat Export"), &[ext])
+                    .save_file()
+                {
+                    match export_nodes_with_cost(
+                        &self.tree,
+                        &nodes,
+                        self.export_format,
+                        &self.settings.storage_tiers,
+                        self.settings.default_cost_per_tib_monthly,
+                        &self.settings.currency_symbol,
+                        &out,
+                    ) {
+                        Ok(n) => {
+                            self.set_toast(
+                                format!(
+                                    "{} ({} {}) {} {}",
+                                    t("Exportado", "Exported"),
+                                    format_count(n as u64),
+                                    t("registros", "records"),
+                                    t("en", "to"),
+                                    out.display()
+                                ),
+                                false,
+                            );
+                            if self.export_format == ExportFormat::ExecutiveHtml {
+                                open_with_default_app(&out);
+                            }
+                            keep = false;
+                        }
+                        Err(e) => self.set_toast(
+                            format!("{}: {e}", t("Error exportando", "Export error")),
+                            true,
+                        ),
+                    }
                 }
             }
         }
 
+        if !keep {
+            self.export_audit_issues = None;
+        }
         self.export_open = keep;
     }
 
@@ -4827,6 +5075,9 @@ impl eframe::App for MediaStatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.hover_status_text.clear();
         self.poll_background();
+        if self.media_probe_active {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
         self.handle_shortcuts(ctx);
 
         // Invalidate Treemap immediately when the user resizes/maximizes/restores the window

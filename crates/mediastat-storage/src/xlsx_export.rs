@@ -10,7 +10,8 @@ use ahash::AHashMap;
 use anyhow::Result;
 use chrono::{DateTime, Local};
 use mediastat_core::{
-    classify_storage_tier, t, FileCategory, NodeFlags, NodeId, ScanTree, StorageTierConfig,
+    classify_storage_tier, format_bitrate_kbps, format_duration_ms, format_fps_x100, t,
+    FileCategory, IssueKind, NodeFlags, NodeId, ScanIssue, ScanTree, StorageTierConfig, WinAttrs,
 };
 use rust_xlsxwriter::{
     Color, Format, FormatAlign, Table, TableColumn, TableFunction, TableStyle, Workbook, Worksheet,
@@ -121,6 +122,10 @@ pub fn write_xlsx_report(
         .copied()
         .filter(|&nid| nid.is_some() && nid != NodeId::ROOT && nid.index() < tree.len())
         .collect();
+    let has_media = !tree.media_meta.is_empty()
+        && valid_nodes
+            .iter()
+            .any(|nid| tree.media_meta.contains_key(nid));
 
     // Aggregates gathered while writing the Files sheet(s)
     let mut total_files = 0u64;
@@ -151,7 +156,7 @@ pub fn write_xlsx_report(
         ws.set_name(&sheet_name)?;
         ws.set_freeze_panes(1, 0)?;
 
-        let headers = [
+        let mut headers: Vec<&str> = vec![
             t("Nombre", "Name"),
             t("Tipo", "Type"),
             "Ext",
@@ -160,8 +165,18 @@ pub fn write_xlsx_report(
             t("En Disco", "On Disk"),
             t("Creado", "Created"),
             t("Modificado", "Modified"),
-            t("Ruta completa", "Full Path"),
         ];
+        if has_media {
+            headers.extend_from_slice(&[
+                t("Resolución", "Resolution"),
+                t("Códec / Color", "Codec / Color"),
+                t("Duración", "Duration"),
+                "FPS",
+                "Bitrate",
+                t("MP / Orientación", "MP / Orientation"),
+            ]);
+        }
+        headers.push(t("Ruta completa", "Full Path"));
 
         for (c, h) in headers.iter().enumerate() {
             ws.write_string_with_format(0, c as u16, *h, &header_fmt)?;
@@ -215,7 +230,23 @@ pub fn write_xlsx_report(
             ws.write_number_with_format(row, 5, alloc_b as f64, byte_fmts.for_bytes(alloc_b))?;
             write_unix_mtime(ws, row, 6, ctime, &date_fmt)?;
             write_unix_mtime(ws, row, 7, mtime, &date_fmt)?;
-            ws.write_string(row, 8, path_str.as_ref())?;
+            if has_media {
+                if let Some(m) = tree.media_meta.get(&nid) {
+                    ws.write_string(row, 8, m.resolution_string())?;
+                    ws.write_string(row, 9, m.codec_color_summary())?;
+                    ws.write_string(row, 10, format_duration_ms(m.duration_ms))?;
+                    ws.write_string(row, 11, format_fps_x100(m.fps_x100))?;
+                    ws.write_string(row, 12, format_bitrate_kbps(m.bitrate_kbps))?;
+                    ws.write_string(row, 13, m.mp_orientation_summary())?;
+                } else {
+                    for c in 8..=13 {
+                        ws.write_string(row, c, "—")?;
+                    }
+                }
+                ws.write_string(row, 14, path_str.as_ref())?;
+            } else {
+                ws.write_string(row, 8, path_str.as_ref())?;
+            }
 
             chunk_logical = chunk_logical.saturating_add(log_b);
             chunk_allocated = chunk_allocated.saturating_add(alloc_b);
@@ -250,9 +281,10 @@ pub fn write_xlsx_report(
             }
         }
 
+        let last_col = (headers.len() - 1) as u16;
         if !chunk.is_empty() {
             let total_row = (chunk.len() + 1) as u32;
-            let cols = vec![
+            let mut cols = vec![
                 TableColumn::new()
                     .set_header(headers[0])
                     .set_total_label(t("Total", "Total")),
@@ -269,13 +301,15 @@ pub fn write_xlsx_report(
                     .set_total_function(TableFunction::Sum),
                 TableColumn::new().set_header(headers[6]),
                 TableColumn::new().set_header(headers[7]),
-                TableColumn::new().set_header(headers[8]),
             ];
+            for h in &headers[8..] {
+                cols.push(TableColumn::new().set_header(*h));
+            }
             let table = Table::new()
                 .set_columns(&cols)
                 .set_total_row(true)
                 .set_style(TableStyle::Medium9);
-            ws.add_table(0, 0, total_row, 8, &table)?;
+            ws.add_table(0, 0, total_row, last_col, &table)?;
             // Ensure the total row cells display the dynamic grand-total unit (TB/GB/MB/KB/B)
             ws.set_cell_format(total_row, 1, &bold_int_fmt)?;
             ws.set_cell_format(total_row, 4, bold_byte_fmts.for_bytes(chunk_logical))?;
@@ -291,7 +325,17 @@ pub fn write_xlsx_report(
         ws.set_column_width(5, 16.0)?; // On Disk
         ws.set_column_width(6, 22.0)?; // Created
         ws.set_column_width(7, 22.0)?; // Modified
-        ws.set_column_width(8, 72.0)?; // Full Path
+        if has_media {
+            ws.set_column_width(8, 15.0)?; // Resolution
+            ws.set_column_width(9, 18.0)?; // Codec / Color
+            ws.set_column_width(10, 12.0)?; // Duration
+            ws.set_column_width(11, 10.0)?; // FPS
+            ws.set_column_width(12, 14.0)?; // Bitrate
+            ws.set_column_width(13, 18.0)?; // MP / Orientation
+            ws.set_column_width(14, 72.0)?; // Full Path
+        } else {
+            ws.set_column_width(8, 72.0)?; // Full Path
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -543,4 +587,164 @@ fn write_unix_mtime(
         ws.write_string(row, col, "—")?;
     }
     Ok(())
+}
+
+/// Write a 2-sheet native Excel `.xlsx` workbook for SysAdmin Audit issues:
+/// 1. `Incidencias` / `Audit Issues` — structured Excel Table with AutoFilter & Count Total Row.
+/// 2. `Resumen` / `Summary` — breakdown by issue kind + NTFS compression savings stats.
+pub fn write_audit_xlsx_report(
+    tree: &ScanTree,
+    issues: &[ScanIssue],
+    output_path: &Path,
+) -> Result<usize> {
+    let mut workbook = Workbook::new();
+
+    let byte_fmts = ByteFormats::new(false);
+    let int_fmt = Format::new()
+        .set_num_format("#,##0")
+        .set_align(FormatAlign::Right);
+    let bold_int_fmt = Format::new()
+        .set_num_format("#,##0")
+        .set_align(FormatAlign::Right)
+        .set_bold();
+    let header_fmt = Format::new()
+        .set_bold()
+        .set_font_color(Color::White)
+        .set_background_color(Color::RGB(0x1E3A5F));
+    let section_title_fmt = Format::new()
+        .set_bold()
+        .set_font_size(12.0)
+        .set_font_color(Color::RGB(0x1E3A5F));
+    let label_bold_fmt = Format::new().set_bold();
+
+    let mut denied_cnt = 0u64;
+    let mut long_cnt = 0u64;
+    let mut cloud_cnt = 0u64;
+
+    // Sheet 1: Audit Issues
+    let chunks: Vec<&[ScanIssue]> = if issues.is_empty() {
+        vec![&[]]
+    } else {
+        issues.chunks(MAX_DATA_ROWS_PER_SHEET).collect()
+    };
+
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let ws = workbook.add_worksheet();
+        let name = if chunk_idx == 0 {
+            t("Incidencias", "Audit Issues").to_string()
+        } else {
+            format!("{} ({})", t("Incidencias", "Audit Issues"), chunk_idx + 1)
+        };
+        ws.set_name(&name)?;
+        ws.set_freeze_panes(1, 0)?;
+
+        let headers = [
+            t("Tipo de Incidencia", "Issue Type"),
+            t("Detalle", "Detail"),
+            t("Longitud Ruta", "Path Length"),
+            t("Ruta Afectada", "Affected Path"),
+        ];
+        for (c, h) in headers.iter().enumerate() {
+            ws.write_string_with_format(0, c as u16, *h, &header_fmt)?;
+        }
+
+        for (i, iss) in chunk.iter().enumerate() {
+            let row = (i + 1) as u32;
+            match iss.kind {
+                IssueKind::AccessDenied => denied_cnt += 1,
+                IssueKind::LongPath => long_cnt += 1,
+                IssueKind::CloudSkipped => cloud_cnt += 1,
+            }
+            let path_str = iss.path.to_string_lossy();
+            let char_len = path_str.chars().count() as f64;
+            ws.write_string(row, 0, iss.kind.label())?;
+            ws.write_string(row, 1, &iss.detail)?;
+            ws.write_number_with_format(row, 2, char_len, &int_fmt)?;
+            ws.write_string(row, 3, path_str.as_ref())?;
+        }
+
+        if !chunk.is_empty() {
+            let total_row = (chunk.len() + 1) as u32;
+            let cols = vec![
+                TableColumn::new()
+                    .set_header(headers[0])
+                    .set_total_label(t("Total", "Total")),
+                TableColumn::new()
+                    .set_header(headers[1])
+                    .set_total_function(TableFunction::Count),
+                TableColumn::new().set_header(headers[2]),
+                TableColumn::new().set_header(headers[3]),
+            ];
+            let table = Table::new()
+                .set_columns(&cols)
+                .set_total_row(true)
+                .set_style(TableStyle::Medium9);
+            ws.add_table(0, 0, total_row, 3, &table)?;
+            ws.set_cell_format(total_row, 1, &bold_int_fmt)?;
+        }
+
+        ws.set_column_width(0, 26.0)?;
+        ws.set_column_width(1, 44.0)?;
+        ws.set_column_width(2, 16.0)?;
+        ws.set_column_width(3, 82.0)?;
+    }
+
+    // Sheet 2: Summary (issues breakdown + active NTFS compression stats)
+    let mut ntfs_comp_files = 0u64;
+    let mut ntfs_comp_logical = 0u64;
+    let mut ntfs_comp_alloc = 0u64;
+    for i in 1..tree.len() {
+        if !tree.flags[i].contains(NodeFlags::IS_DIR)
+            && !tree.flags[i].contains(NodeFlags::IS_DELETED)
+            && tree.win_attrs[i].contains(WinAttrs::COMPRESSED)
+        {
+            ntfs_comp_files += 1;
+            ntfs_comp_logical = ntfs_comp_logical.saturating_add(tree.logical_sizes[i]);
+            ntfs_comp_alloc = ntfs_comp_alloc.saturating_add(tree.allocated_sizes[i]);
+        }
+    }
+    let ntfs_saved = ntfs_comp_logical.saturating_sub(ntfs_comp_alloc);
+
+    {
+        let ws = workbook.add_worksheet();
+        ws.set_name(t("Resumen", "Summary"))?;
+        ws.write_string_with_format(
+            0,
+            0,
+            t("Resumen de Auditoría SysAdmin", "SysAdmin Audit Summary"),
+            &section_title_fmt,
+        )?;
+        let rows: [(&str, u64); 4] = [
+            (t("Total incidencias exportadas", "Total exported issues"), issues.len() as u64),
+            (t("Acceso Denegado", "Access Denied"), denied_cnt),
+            (t("Rutas > 260 caracteres", "Paths > 260 chars"), long_cnt),
+            ("Cloud / OneDrive Offline", cloud_cnt),
+        ];
+        for (idx, (lbl, val)) in rows.iter().enumerate() {
+            let r = (idx + 2) as u32;
+            ws.write_string_with_format(r, 0, *lbl, &label_bold_fmt)?;
+            ws.write_number_with_format(r, 1, *val as f64, &int_fmt)?;
+        }
+
+        ws.write_string_with_format(
+            8,
+            0,
+            t("Compresión NTFS Activa", "Active NTFS Compression"),
+            &section_title_fmt,
+        )?;
+        ws.write_string_with_format(10, 0, t("Archivos comprimidos", "Compressed files"), &label_bold_fmt)?;
+        ws.write_number_with_format(10, 1, ntfs_comp_files as f64, &int_fmt)?;
+        ws.write_string_with_format(11, 0, t("Tamaño lógico", "Logical size"), &label_bold_fmt)?;
+        ws.write_number_with_format(11, 1, ntfs_comp_logical as f64, byte_fmts.for_bytes(ntfs_comp_logical))?;
+        ws.write_string_with_format(12, 0, t("En disco", "On disk"), &label_bold_fmt)?;
+        ws.write_number_with_format(12, 1, ntfs_comp_alloc as f64, byte_fmts.for_bytes(ntfs_comp_alloc))?;
+        ws.write_string_with_format(13, 0, t("Espacio ahorrado", "Space saved"), &label_bold_fmt)?;
+        ws.write_number_with_format(13, 1, ntfs_saved as f64, byte_fmts.for_bytes(ntfs_saved))?;
+
+        ws.set_column_width(0, 32.0)?;
+        ws.set_column_width(1, 20.0)?;
+    }
+
+    workbook.save(output_path)?;
+    Ok(issues.len())
 }

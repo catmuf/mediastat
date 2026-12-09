@@ -347,6 +347,40 @@ impl OptionsDialogState {
                 "Set 'Scan worker threads' to 0 (Auto) to use individual per-drive-type thread counts",
             ));
         });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t(
+                "Hilos del analizador media (bajo demanda):",
+                "Media Analyzer threads (on-demand):",
+            ));
+            ui.add(
+                egui::DragValue::new(&mut s.media_probe_threads)
+                    .range(1..=64)
+                    .speed(0.2),
+            );
+            ui.label(
+                RichText::new(t("Por defecto: 16 (Rust puro)", "Default: 16 (pure Rust)"))
+                    .small()
+                    .weak(),
+            );
+            if ui
+                .add_enabled(
+                    s.media_probe_threads != 16 || s.media_probe_ffprobe_fallback,
+                    egui::Button::new(RichText::new(t("↺ Por defecto", "↺ Reset defaults")).small()),
+                )
+                .clicked()
+            {
+                s.media_probe_threads = 16;
+                s.media_probe_ffprobe_fallback = false;
+            }
+        });
+        ui.checkbox(
+            &mut s.media_probe_ffprobe_fallback,
+            t(
+                "Usar ffprobe como respaldo solo para formatos de vídeo exóticos (.vob, .mxf, .rmvb, .mpg) no soportados en Rust puro",
+                "Use ffprobe fallback only for rare video formats (.vob, .mxf, .rmvb, .mpg) not parsed natively in pure Rust",
+            ),
+        );
         ui.checkbox(
             &mut s.use_backup_restore_privilege,
             t(

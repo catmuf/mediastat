@@ -2013,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "mediastat-cli"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2028,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "mediastat-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "ahash",
  "bitflags 2.13.2",
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "mediastat-gui"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "mediastat-scanner"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "ahash",
  "blake3",
@@ -2077,6 +2077,7 @@ dependencies = [
  "parking_lot",
  "rayon",
  "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
@@ -2086,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "mediastat-storage"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "ahash",
  "anyhow",

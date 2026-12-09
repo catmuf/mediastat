@@ -4,7 +4,7 @@ use ahash::AHashSet;
 use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use mediastat_core::{
-    format_bytes, format_count, t, IssueKind, NodeFlags, ScanTree, WinAttrs,
+    format_bytes, format_count, t, IssueKind, NodeFlags, ScanIssue, ScanTree, WinAttrs,
 };
 use mediastat_scanner::is_process_elevated;
 
@@ -50,7 +50,8 @@ impl Default for SysAdminAuditState {
 }
 
 impl SysAdminAuditState {
-    pub fn show(&mut self, ui: &mut Ui, tree: &ScanTree) {
+    pub fn show(&mut self, ui: &mut Ui, tree: &ScanTree) -> Option<Vec<ScanIssue>> {
+        let mut export_requested: Option<Vec<ScanIssue>> = None;
         let sum = tree.summary();
 
         // Compute NTFS-compressed savings summary across the tree
@@ -70,6 +71,7 @@ impl SysAdminAuditState {
         let ntfs_saved = ntfs_comp_logical.saturating_sub(ntfs_comp_alloc);
 
         let pal = UiPalette::of(ui);
+        let mut export_all_filtered_clicked = false;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut self.filter,
@@ -103,6 +105,27 @@ impl SysAdminAuditState {
                 AuditFilter::CloudOffline,
                 format!("☁ Cloud/OneDrive Offline ({})", format_count(sum.cloud_offline_count)),
             );
+
+            ui.separator();
+            let current_count = match self.filter {
+                AuditFilter::All => tree.issues.len() as u64,
+                AuditFilter::AccessDenied => sum.access_denied_count,
+                AuditFilter::LongPaths => sum.long_path_count,
+                AuditFilter::CloudOffline => sum.cloud_offline_count,
+            };
+            if ui
+                .add_enabled(
+                    current_count > 0,
+                    egui::Button::new(t("📤 Exportar resultados...", "📤 Export results...")),
+                )
+                .on_hover_text(t(
+                    "Exportar las incidencias visibles a Excel (.xlsx), CSV, JSON o JSONL",
+                    "Export visible audit issues to Excel (.xlsx), CSV, JSON, or JSONL",
+                ))
+                .clicked()
+            {
+                export_all_filtered_clicked = true;
+            }
 
             if !is_process_elevated() && sum.access_denied_count > 0 {
                 ui.separator();
@@ -174,6 +197,10 @@ impl SysAdminAuditState {
             }
         });
 
+        if export_all_filtered_clicked && !filtered.is_empty() {
+            export_requested = Some(filtered.iter().map(|(_, iss)| (*iss).clone()).collect());
+        }
+
         self.selected_issues.retain(|&idx| idx < tree.issues.len());
 
         if filtered.is_empty() {
@@ -188,15 +215,16 @@ impl SysAdminAuditState {
                     .color(pal.success),
                 );
             });
-            return;
+            return export_requested;
         }
 
         if !self.selected_issues.is_empty() {
-            let sel_paths: Vec<_> = filtered
+            let sel_issues: Vec<ScanIssue> = filtered
                 .iter()
                 .filter(|(idx, _)| self.selected_issues.contains(idx))
-                .map(|(_, iss)| iss.path.clone())
+                .map(|(_, iss)| (*iss).clone())
                 .collect();
+            let sel_paths: Vec<_> = sel_issues.iter().map(|iss| iss.path.clone()).collect();
             if !sel_paths.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -219,6 +247,12 @@ impl SysAdminAuditState {
                     }
                     if ui.button(t("📂 Explorador", "📂 Explorer")).clicked() {
                         reveal_multiple_in_explorer(&sel_paths, 5);
+                    }
+                    if ui
+                        .button(t("📤 Exportar selección...", "📤 Export selection..."))
+                        .clicked()
+                    {
+                        export_requested = Some(sel_issues);
                     }
                     if ui.button(t("✕ Limpiar", "✕ Clear")).clicked() {
                         self.selected_issues.clear();
@@ -417,5 +451,6 @@ impl SysAdminAuditState {
                 self.sort_desc = false;
             }
         }
+        export_requested
     }
 }

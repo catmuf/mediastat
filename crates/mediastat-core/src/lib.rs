@@ -3,6 +3,7 @@ pub mod categories;
 pub mod filtering;
 pub mod format;
 pub mod i18n;
+pub mod media_meta;
 pub mod profile;
 pub mod settings;
 
@@ -25,6 +26,10 @@ pub use format::{
     WINDIRSTAT_TREE_DEPTH_8,
 };
 pub use i18n::{active_language, set_active_language, t, t_for, Language};
+pub use media_meta::{
+    format_bitrate_kbps, format_duration_ms, format_fps_x100, ColorSpace, MediaCodec, MediaKind,
+    MediaMeta, MediaOrientation,
+};
 pub use profile::ScanConfig;
 pub use settings::{
     AppSettings, CleanupRefreshPolicy, LayoutAxis, LayoutDef, LayoutPaneKind, ProcessPriority,
